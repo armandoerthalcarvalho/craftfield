@@ -1,0 +1,6 @@
+{
+  "name": "Craftfield",
+  "description": "A 3D first-person voxel sandbox game where you explore procedural biomes, mine resources, and build anything block by block.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

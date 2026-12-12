@@ -1,0 +1,211 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: 'Silkscreen', 'JetBrains Mono', ui-monospace, monospace;
+    -webkit-font-smoothing: none;
+  }
+
+  .font-pixel {
+    font-family: 'Silkscreen', 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  .font-mono-nums {
+    font-family: 'Silkscreen', 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.mc-shadow {
+  text-shadow: 2px 2px 0 #1b1b1b;
+}
+
+.mc-shadow-sm {
+  text-shadow: 1px 1px 0 #141414;
+}
+
+/* Authentic Minecraft stone-slab button */
+.mc-btn {
+  background-color: #727272;
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.04) 0px,
+      rgba(255, 255, 255, 0.04) 4px,
+      rgba(0, 0, 0, 0.05) 4px,
+      rgba(0, 0, 0, 0.05) 8px
+    ),
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.03) 0px,
+      rgba(255, 255, 255, 0.03) 4px,
+      transparent 4px,
+      transparent 8px
+    );
+  border: 2px solid #000000;
+  box-shadow:
+    inset 2px 2px 0 #aaaaaa,
+    inset -2px -3px 0 #484848;
+  color: #f4f4f4;
+  text-shadow: 2px 2px 0 #2a2a2a;
+  transition: background-color 80ms steps(2);
+}
+
+.mc-btn:hover:not(:disabled) {
+  background-color: #7b88a8;
+  box-shadow:
+    inset 2px 2px 0 #b5c3e8,
+    inset -2px -3px 0 #4d5873;
+  color: #ffffa0;
+}
+
+.mc-btn:active:not(:disabled) {
+  box-shadow:
+    inset 2px 2px 0 #484848,
+    inset -2px -2px 0 #9a9a9a;
+  transform: translateY(1px);
+}
+
+.mc-btn:disabled {
+  background-color: #464646;
+  background-image: none;
+  box-shadow: inset 2px 2px 0 #333333;
+  color: #909090;
+  text-shadow: 1px 1px 0 #242424;
+  cursor: not-allowed;
+}
+
+.mc-btn-green {
+  background-color: #4a8c32;
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.05) 0px,
+      rgba(255, 255, 255, 0.05) 4px,
+      rgba(0, 0, 0, 0.06) 4px,
+      rgba(0, 0, 0, 0.06) 8px
+    );
+  border: 2px solid #000000;
+  box-shadow:
+    inset 2px 2px 0 #82cf5e,
+    inset -2px -3px 0 #2b541b;
+  color: #ffffff;
+  text-shadow: 2px 2px 0 #1b3611;
+  transition: background-color 80ms steps(2);
+}
+
+.mc-btn-green:hover:not(:disabled) {
+  background-color: #59a63d;
+  box-shadow:
+    inset 2px 2px 0 #9ce678,
+    inset -2px -3px 0 #346621;
+  color: #ffffb8;
+}
+
+.mc-btn-green:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Classic Minecraft Light-Stone GUI Window (Inventory / Crafting / World Gen) */
+.mc-gui {
+  background-color: #c6c6c6;
+  border: 2px solid #000000;
+  box-shadow:
+    inset 3px 3px 0 #ffffff,
+    inset -3px -3px 0 #555555,
+    0 16px 40px rgba(0, 0, 0, 0.65);
+  color: #3f3f3f;
+}
+
+.mc-slot {
+  background-color: #8b8b8b;
+  border: 1px solid #373737;
+  box-shadow:
+    inset 2px 2px 0 #373737,
+    inset -2px -2px 0 #ffffff;
+}
+
+.mc-slot:hover {
+  background-color: #a6a6a6;
+}
+
+.mc-slot-active {
+  background-color: #a4adbf;
+  border: 2px solid #ffffff;
+  box-shadow:
+    inset 2px 2px 0 #555c6b,
+    0 0 0 2px #000000;
+}
+
+/* Classic Minecraft translucent dark hotbar */
+.mc-hotbar {
+  background-color: rgba(18, 18, 18, 0.72);
+  border: 2px solid #000000;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.18),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.65);
+}
+
+.mc-hotbar-slot {
+  background-color: rgba(34, 34, 34, 0.65);
+  box-shadow:
+    inset 2px 2px 0 rgba(0, 0, 0, 0.68),
+    inset -2px -2px 0 rgba(255, 255, 255, 0.22);
+}
+
+.mc-hotbar-selected {
+  background-color: rgba(88, 88, 88, 0.72);
+  outline: 3px solid #f5f5f5;
+  box-shadow:
+    0 0 0 5px #000000,
+    inset 2px 2px 0 rgba(255, 255, 255, 0.35);
+  z-index: 2;
+}
+
+@keyframes mc-splash-pulse {
+  0%,
+  100% {
+    transform: rotate(-10deg) scale(1);
+  }
+  50% {
+    transform: rotate(-10deg) scale(1.07);
+  }
+}
+
+.mc-splash {
+  animation: mc-splash-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes mc-hunger-shake {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-1.5px);
+  }
+}
+
+.mc-hunger-low {
+  animation: mc-hunger-shake 0.35s steps(2) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
