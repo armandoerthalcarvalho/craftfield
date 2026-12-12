@@ -19,6 +19,8 @@ jobs:
     name: Build static site
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
 
     steps:
       - name: Checkout repository
@@ -29,11 +31,23 @@ jobs:
         with:
           node-version-file: '.nvmrc'
 
+      - name: Check GitHub Pages configuration
+        id: check_pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BUILD_TYPE=$(gh api "/repos/${{ github.repository }}/pages" --jq '.build_type' 2>/dev/null || echo "none")
+          if [ "$BUILD_TYPE" = "workflow" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Pages is not enabled for GitHub Actions yet (current: $BUILD_TYPE). Skipping publish; set Settings -> Pages -> Source to 'GitHub Actions' to deploy."
+          fi
+
       - name: Configure GitHub Pages
         id: pages
+        if: steps.check_pages.outputs.enabled == 'true'
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - name: Cache npm store
         uses: actions/cache@v4
@@ -48,7 +62,7 @@ jobs:
           if [ -f package-lock.json ]; then
             npm ci
           else
-            npm install --no-audit --no-fund
+            npm install --no-audit --no-fund --legacy-peer-deps
           fi
 
       - name: Typecheck
@@ -56,16 +70,18 @@ jobs:
 
       - name: Build for GitHub Pages
         env:
-          VITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}/
+          VITE_BASE_PATH: ${{ steps.check_pages.outputs.enabled == 'true' && format('{0}/', steps.pages.outputs.base_path) || format('/{0}/', github.event.repository.name) }}
         run: npm run build
 
       - name: Upload Pages artifact
+        if: steps.check_pages.outputs.enabled == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist
 
   deploy:
     name: Deploy to GitHub Pages
+    if: needs.build.outputs.pages_enabled == 'true'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
