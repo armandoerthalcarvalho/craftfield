@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { ATLAS_GRID, BLOCKS, BlockId } from './blocks';
-import { MAX_WORLD_X, MAX_WORLD_Z, MIN_WORLD_X, MIN_WORLD_Z, VoxelWorld, WATER_LEVEL } from './world';
+import { MAX_WORLD_X, MAX_WORLD_Z, MIN_WORLD_X, MIN_WORLD_Z, VoxelWorld, WATER_LEVEL, WORLD_HEIGHT } from './world';
 
 /**
  * Composite 3-12 part procedural 3D models & pooled effects:
@@ -1488,44 +1488,53 @@ export class WildlifeManager {
       while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
       m.yaw += yawDiff * (1 - Math.exp(-(isAggressive || m.panicTimer > 0 ? 10 : 5) * dt));
 
+      const mobInWater =
+        world.getBlock(m.x, m.y + 0.15, m.z) === BlockId.Water ||
+        world.getBlock(m.x, m.y + 0.7, m.z) === BlockId.Water;
+      const effectiveSpeed = mobInWater ? moveSpeed * 0.62 : moveSpeed;
+
       if (desiredMove) {
-        const nx = m.x + Math.sin(m.yaw) * moveSpeed * dt;
-        const nz = m.z + Math.cos(m.yaw) * moveSpeed * dt;
+        const nx = m.x + Math.sin(m.yaw) * effectiveSpeed * dt;
+        const nz = m.z + Math.cos(m.yaw) * effectiveSpeed * dt;
         const groundY = world.findGroundBelow(nx, m.y + 0.5, nz);
         const topBlock = world.getBlock(Math.floor(nx), groundY, Math.floor(nz));
-        const footClear = !BLOCKS[world.getBlock(Math.floor(nx), groundY + 1, Math.floor(nz))]?.solid;
+        const aboveBlock = world.getBlock(Math.floor(nx), groundY + 1, Math.floor(nz));
+        const footClear = !BLOCKS[aboveBlock]?.solid;
         const headClear =
           m.height <= 1.1 || !BLOCKS[world.getBlock(Math.floor(nx), groundY + 2, Math.floor(nz))]?.solid;
         const heightDelta = groundY + 1 - m.y;
 
+        // Land mobs avoid stepping into deep water from dry land, but CAN swim out of water onto shore!
+        const nextIsWater = aboveBlock === BlockId.Water || topBlock === BlockId.Water;
+        const waterAllowed = mobInWater || (!nextIsWater && (groundY > WATER_LEVEL || world.preset === 'flat'));
+
         if (
           footClear &&
           headClear &&
-          topBlock !== BlockId.Water &&
-          (groundY > WATER_LEVEL || world.preset === 'flat') &&
-          heightDelta <= 1.05 &&
+          waterAllowed &&
+          heightDelta <= (mobInWater ? 1.25 : 1.05) &&
           heightDelta >= -1.8 &&
           Math.abs(nx) < 52 &&
           Math.abs(nz) < 52
         ) {
           m.x = nx;
           m.z = nz;
-          if (heightDelta > 0.15 && Math.abs(m.vy) < 0.05) {
-            m.vy = 5.1;
+          if (heightDelta > 0.15 && (mobInWater || Math.abs(m.vy) < 0.05)) {
+            m.vy = Math.max(m.vy, mobInWater ? 5.6 : 5.1);
           }
         } else if (!isAggressive) {
           m.targetYaw += Math.PI * 0.78;
         } else {
           // Hostile sidestep around obstacle
-          const sideX = m.x + Math.cos(m.yaw) * moveSpeed * 0.65 * dt;
-          const sideZ = m.z - Math.sin(m.yaw) * moveSpeed * 0.65 * dt;
+          const sideX = m.x + Math.cos(m.yaw) * effectiveSpeed * 0.65 * dt;
+          const sideZ = m.z - Math.sin(m.yaw) * effectiveSpeed * 0.65 * dt;
           if (!BLOCKS[world.getBlock(Math.floor(sideX), Math.floor(m.y + 0.5), Math.floor(sideZ))]?.solid) {
             m.x = sideX;
             m.z = sideZ;
           }
         }
 
-        const strideRate = m.kind === 'chicken' || m.kind === 'spider' ? 12 : 7.8;
+        const strideRate = (m.kind === 'chicken' || m.kind === 'spider' ? 12 : 7.8) * (mobInWater ? 0.75 : 1);
         m.walkPhase += dt * strideRate * (m.panicTimer > 0 ? 1.6 : 1);
         const swing = Math.sin(m.walkPhase) * 0.48;
         if (m.kind === 'spider') {
@@ -1567,9 +1576,19 @@ export class WildlifeManager {
         m.wings[1].rotation.z = -flutter;
       }
 
-      // Roof-safe floor grounding
+      // Roof-safe floor grounding with water buoyancy bobbing
       const floorY = world.findGroundBelow(m.x, m.y, m.z) + 1;
-      m.vy -= 18 * dt;
+      if (mobInWater) {
+        let topWaterY = Math.floor(m.y + 0.35);
+        while (topWaterY + 1 < WORLD_HEIGHT && world.getBlock(m.x, topWaterY + 1, m.z) === BlockId.Water) {
+          topWaterY++;
+        }
+        const floatTargetY = Math.max(floorY, topWaterY + 0.42);
+        const buoyVy = THREE.MathUtils.clamp((floatTargetY - m.y) * 5.2, -2.5, 4.2);
+        m.vy = THREE.MathUtils.lerp(m.vy, buoyVy, 1 - Math.exp(-7 * dt));
+      } else {
+        m.vy -= 18 * dt;
+      }
       m.y += m.vy * dt;
       if (m.y <= floorY) {
         m.y = floorY;
@@ -1689,7 +1708,14 @@ export class ProjectileManager {
         continue;
       }
 
-      a.vy -= 12.5 * dt;
+      const inWater = world.getBlock(a.x, a.y, a.z) === BlockId.Water;
+      a.vy -= (inWater ? 5.5 : 12.5) * dt;
+      if (inWater) {
+        const waterDrag = Math.exp(-5.0 * dt);
+        a.vx *= waterDrag;
+        a.vy *= waterDrag;
+        a.vz *= waterDrag;
+      }
       const steps = 3;
       const sDt = dt / steps;
       let removed = false;
@@ -2360,9 +2386,20 @@ export class DroppedItemManager {
       d.vx *= damp;
       d.vz *= damp;
 
-      // Vertical gravity & clean floor landing
+      // Vertical gravity with buoyant water floating so drops rise to the surface
       const floorY = world.findGroundBelow(d.x, d.y - 0.1, d.z) + 1.22;
-      d.vy -= 16 * dt;
+      const inWater = world.getBlock(d.x, d.y - 0.15, d.z) === BlockId.Water;
+      if (inWater) {
+        let topWaterY = Math.floor(d.y - 0.15);
+        while (topWaterY + 1 < WORLD_HEIGHT && world.getBlock(d.x, topWaterY + 1, d.z) === BlockId.Water) {
+          topWaterY++;
+        }
+        const surfaceTargetY = Math.max(floorY, topWaterY + 0.78);
+        const floatVy = THREE.MathUtils.clamp((surfaceTargetY - d.y) * 5.0, -2.0, 3.4);
+        d.vy = THREE.MathUtils.lerp(d.vy, floatVy, 1 - Math.exp(-7 * dt));
+      } else {
+        d.vy -= 16 * dt;
+      }
       d.y += d.vy * dt;
       if (d.y <= floorY) {
         d.y = floorY;

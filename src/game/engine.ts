@@ -197,6 +197,7 @@ export class CraftfieldEngine {
   private flying = false;
   private sneaking = false;
   private underwater = false;
+  private wasInWater = false;
   private photoMode = false;
   private showMinimap = true;
   private coyoteTimer = 0;
@@ -221,6 +222,8 @@ export class CraftfieldEngine {
   private stepAccum = 0;
   private chimneySmokeTimer = 0;
   private growthTimer = 0;
+  private waterFlowTimer = 0;
+  private waterSoundCooldown = 0;
   private respawnCheckTimer = 0;
   private xp = 0;
   private blocksPlaced = 0;
@@ -729,6 +732,9 @@ export class CraftfieldEngine {
     this.oxygen = this.maxOxygen;
     this.playerHurtCooldown = 0;
     this.flying = false;
+    this.wasInWater = false;
+    this.wasFalling = false;
+    this.waterFlowTimer = 0;
     this.viewmodel.setHeldItem(this.hotbar[this.selectedSlot]);
   }
 
@@ -855,6 +861,10 @@ export class CraftfieldEngine {
     this.deathCause = null;
     this.playerHurtCooldown = 1.0;
     this.flying = false;
+    this.wasInWater = false;
+    this.underwater = false;
+    this.wasFalling = false;
+    this.waterFlowTimer = 0;
     this.tntManager.clear();
     this.projectiles.clear();
     this.screen = 'playing';
@@ -868,6 +878,8 @@ export class CraftfieldEngine {
   public teleportHome() {
     this.pos.set(...this.getSafeSpawnPosition());
     this.vel.set(0, 0, 0);
+    this.wasInWater = false;
+    this.wasFalling = false;
     this.pushToast('Returned to Homestead');
     this.emitHud();
   }
@@ -984,6 +996,7 @@ export class CraftfieldEngine {
     this.photoMode = false;
     this.damageFlash = 0;
     this.underwater = false;
+    this.wasInWater = false;
     this.tntManager.clear();
     this.projectiles.clear();
     this.viewmodel.group.visible = false;
@@ -1719,7 +1732,10 @@ export class CraftfieldEngine {
       this.inventory[blockToPlace] = Math.max(0, (this.inventory[blockToPlace] ?? 0) - 1);
     }
 
-    if (def.requiresSoil) {
+    if (blockToPlace === BlockId.Water) {
+      this.audio.playSplash();
+      this.particles.burst(px, py, pz, '#60b6ff', 8, 0.7);
+    } else if (def.requiresSoil) {
       this.audio.playPlant();
       this.particles.burst(px, py, pz, def.particleColor, 6, 0.5);
     } else {
@@ -1862,6 +1878,60 @@ export class CraftfieldEngine {
     return this.collidesAt(x, y - 0.25, z);
   }
 
+  private sampleWaterState(x: number, y: number, z: number): {
+    inWater: boolean;
+    underwater: boolean;
+    surfaceY: number;
+  } {
+    const r = PLAYER_RADIUS * 0.72;
+    const eyeY = y + EYE_HEIGHT + this.eyeOffsetSmooth;
+    const sampleYLevels = [y + 0.06, y + 0.65, y + 1.2, eyeY];
+    const offsets: [number, number][] = [
+      [0, 0],
+      [-r, -r],
+      [r, -r],
+      [-r, r],
+      [r, r],
+    ];
+
+    let maxWaterSurfaceY = -Infinity;
+    let bodyTouchesWater = false;
+    let eyesTouchWater = false;
+
+    for (const sy of sampleYLevels) {
+      for (const [ox, oz] of offsets) {
+        const bx = Math.floor(x + ox);
+        const by = Math.floor(sy);
+        const bz = Math.floor(z + oz);
+        if (this.world.getBlock(bx, by, bz) === BlockId.Water) {
+          let topY = by;
+          while (
+            topY + 1 < WORLD_HEIGHT &&
+            this.world.getBlock(bx, topY + 1, bz) === BlockId.Water
+          ) {
+            topY++;
+          }
+          const surfaceY = topY + 0.88;
+          if (surfaceY > maxWaterSurfaceY) {
+            maxWaterSurfaceY = surfaceY;
+          }
+          if (y < surfaceY - 0.04) {
+            bodyTouchesWater = true;
+          }
+          if (sy === eyeY && eyeY < surfaceY - 0.03) {
+            eyesTouchWater = true;
+          }
+        }
+      }
+    }
+
+    return {
+      inWater: bodyTouchesWater,
+      underwater: eyesTouchWater,
+      surfaceY: maxWaterSurfaceY,
+    };
+  }
+
   private updatePlayerPhysics(dt: number) {
     const keyTurnSpeed = 2.05;
     if (this.heldKeys.has('ArrowLeft')) this.yaw += keyTurnSpeed * dt;
@@ -1892,44 +1962,58 @@ export class CraftfieldEngine {
       wishZ /= wishLen;
     }
 
-    const feetBlock = this.world.getBlock(this.pos.x, this.pos.y + 0.25, this.pos.z);
-    const headBlock = this.world.getBlock(this.pos.x, this.pos.y + EYE_HEIGHT, this.pos.z);
-    const inWater = feetBlock === BlockId.Water || headBlock === BlockId.Water;
-    const wasUnderwater = this.underwater;
-    this.underwater = headBlock === BlockId.Water;
-    if (!wasUnderwater && inWater && this.vel.y < -3.5) {
-      this.audio.playSplash();
+    const water = this.sampleWaterState(this.pos.x, this.pos.y, this.pos.z);
+    const inWater = water.inWater && !this.flying;
+    const prevInWater = this.wasInWater;
+    this.wasInWater = inWater;
+    this.underwater = water.underwater && !this.flying;
+
+    // Cushion high falls on water entry + spawn splash particles & audio
+    if (!prevInWater && inWater) {
+      if (this.vel.y < -3.2) {
+        this.audio.playSplash();
+        this.particles.burst(this.pos.x - 0.5, water.surfaceY - 0.4, this.pos.z - 0.5, '#86d2ff', 14, 1.15);
+      }
+      if (this.vel.y < -4.0) {
+        this.vel.y = Math.max(this.vel.y * 0.32, -3.6);
+      }
+      this.vel.x *= 0.72;
+      this.vel.z *= 0.72;
+      this.wasFalling = false;
     }
 
     // Explicit ground probe BEFORE jump handling (eliminates high-Hz framerate onGround flicker!)
     const groundedNow =
       !this.flying &&
-      !inWater &&
       this.vel.y <= 0.05 &&
       this.collidesAt(this.pos.x, this.pos.y - 0.04, this.pos.z);
     if (groundedNow) {
       this.onGround = true;
-      this.coyoteTimer = 0.13;
+      this.coyoteTimer = inWater ? 0 : 0.13;
     }
 
     const moveSpeed = this.flying
       ? FLY_SPEED
       : inWater
-        ? WALK_SPEED * 0.65
+        ? this.sneaking
+          ? WALK_SPEED * 0.52
+          : sprinting
+            ? WALK_SPEED * 0.92
+            : WALK_SPEED * 0.68
         : this.sneaking
           ? SNEAK_SPEED
           : sprinting
             ? SPRINT_SPEED
             : WALK_SPEED;
 
-    const accel = this.onGround || this.flying ? 15.0 : 7.2;
+    const accel = this.flying ? 15.0 : inWater ? 9.5 : this.onGround ? 15.0 : 7.2;
     const damp = 1 - Math.exp(-accel * dt);
     this.vel.x += (wishX * moveSpeed - this.vel.x) * damp;
     this.vel.z += (wishZ * moveSpeed - this.vel.z) * damp;
 
     if (this.jumpCooldown > 0) this.jumpCooldown = Math.max(0, this.jumpCooldown - dt);
 
-    // Vertical velocity & rock-solid jumping (supports holding Space to hop continuously!)
+    // Vertical velocity: Flight / Buoyant Swimming + Diving / Land Jumping
     if (this.flying) {
       const up =
         (this.heldKeys.has('Space') ? 1 : 0) -
@@ -1938,11 +2022,25 @@ export class CraftfieldEngine {
       this.wasFalling = false;
     } else if (inWater) {
       this.wasFalling = false;
-      this.onGround = false;
+      const depthBelowSurface = water.surfaceY - this.pos.y;
       if (this.heldKeys.has('Space')) {
-        this.vel.y = THREE.MathUtils.lerp(this.vel.y, 4.9, 1 - Math.exp(-9 * dt));
+        // Swim upward, and tread smoothly at the water surface instead of jittering in/out of the water voxel
+        if (depthBelowSurface < 0.72) {
+          const targetY = water.surfaceY - 0.55;
+          const surfaceHoldVy = THREE.MathUtils.clamp((targetY - this.pos.y) * 6.5, -1.2, 4.4);
+          this.vel.y = THREE.MathUtils.lerp(this.vel.y, surfaceHoldVy, 1 - Math.exp(-11 * dt));
+        } else {
+          this.vel.y = THREE.MathUtils.lerp(this.vel.y, 5.2, 1 - Math.exp(-10 * dt));
+        }
+        this.onGround = false;
+      } else if (this.sneaking) {
+        // Dive downward smoothly with C
+        this.vel.y = THREE.MathUtils.lerp(this.vel.y, -4.6, 1 - Math.exp(-9 * dt));
+      } else if (groundedNow) {
+        this.vel.y = 0;
       } else {
-        this.vel.y = THREE.MathUtils.lerp(this.vel.y, -1.5, 1 - Math.exp(-5 * dt));
+        // Gentle sink / natural underwater drag
+        this.vel.y = THREE.MathUtils.lerp(this.vel.y, -1.65, 1 - Math.exp(-5.5 * dt));
       }
     } else {
       if (!groundedNow) {
@@ -1975,6 +2073,8 @@ export class CraftfieldEngine {
         if (!this.wasFalling) {
           this.wasFalling = true;
           this.fallStartY = this.pos.y;
+        } else {
+          this.fallStartY = Math.max(this.fallStartY, this.pos.y);
         }
       }
     }
@@ -1986,10 +2086,15 @@ export class CraftfieldEngine {
       MAX_WORLD_X - 0.5,
     );
     const blockedEdgeX =
-      this.sneaking && this.onGround && !this.hasSolidGroundBelow(nextX, this.pos.y, this.pos.z);
+      !inWater &&
+      this.sneaking &&
+      this.onGround &&
+      !this.hasSolidGroundBelow(nextX, this.pos.y, this.pos.z);
+    let collidedHoriz = false;
     if (!blockedEdgeX && !this.collidesAt(nextX, this.pos.y, this.pos.z)) {
       this.pos.x = nextX;
     } else {
+      if (!blockedEdgeX && Math.abs(wishX) > 0.1) collidedHoriz = true;
       this.vel.x = 0;
     }
 
@@ -2000,11 +2105,38 @@ export class CraftfieldEngine {
       MAX_WORLD_Z - 0.5,
     );
     const blockedEdgeZ =
-      this.sneaking && this.onGround && !this.hasSolidGroundBelow(this.pos.x, this.pos.y, nextZ);
+      !inWater &&
+      this.sneaking &&
+      this.onGround &&
+      !this.hasSolidGroundBelow(this.pos.x, this.pos.y, nextZ);
     if (!blockedEdgeZ && !this.collidesAt(this.pos.x, this.pos.y, nextZ)) {
       this.pos.z = nextZ;
     } else {
+      if (!blockedEdgeZ && Math.abs(wishZ) > 0.1) collidedHoriz = true;
       this.vel.z = 0;
+    }
+
+    // Shoreline auto-vault: pushing against a 1-block bank while swimming/holding Space hops cleanly onto land!
+    if (
+      (inWater || prevInWater) &&
+      !this.flying &&
+      collidedHoriz &&
+      wishLen > 0.1 &&
+      (this.heldKeys.has('Space') || water.surfaceY - this.pos.y < 1.1)
+    ) {
+      const probeX = THREE.MathUtils.clamp(
+        this.pos.x + wishX * 0.35,
+        MIN_WORLD_X + 1.5,
+        MAX_WORLD_X - 0.5,
+      );
+      const probeZ = THREE.MathUtils.clamp(
+        this.pos.z + wishZ * 0.35,
+        MIN_WORLD_Z + 1.5,
+        MAX_WORLD_Z - 0.5,
+      );
+      if (!this.collidesAt(probeX, this.pos.y + 1.05, probeZ)) {
+        this.vel.y = Math.max(this.vel.y, 7.6);
+      }
     }
 
     // Sub-stepped Y sweep with clean integer landing snap
@@ -2015,7 +2147,8 @@ export class CraftfieldEngine {
       const stepDy = totalDy / steps;
 
       for (let s = 0; s < steps; s++) {
-        const candidateY = THREE.MathUtils.clamp(this.pos.y + stepDy, 1.0, WORLD_HEIGHT + 22);
+        // Allow Y sweep down to 0.0 so falling onto Bedrock at y=0 triggers collision and landing damage
+        const candidateY = THREE.MathUtils.clamp(this.pos.y + stepDy, 0.0, WORLD_HEIGHT + 22);
         if (!this.collidesAt(this.pos.x, candidateY, this.pos.z)) {
           this.pos.y = candidateY;
         } else {
@@ -2031,16 +2164,16 @@ export class CraftfieldEngine {
       }
     }
 
-    if (!landed && this.vel.y <= 0.01 && !this.flying && !inWater) {
+    if (!landed && this.vel.y <= 0.01 && !this.flying) {
       this.onGround = this.collidesAt(this.pos.x, this.pos.y - 0.04, this.pos.z);
     } else if (this.vel.y > 0.01) {
       this.onGround = false;
     }
 
-    if (landed && this.wasFalling && this.mode === 'survival') {
+    if (landed && this.wasFalling && this.mode === 'survival' && !inWater) {
       const dropDist = this.fallStartY - this.pos.y;
-      if (dropDist > 4.2) {
-        const dmg = Math.min(14, Math.floor((dropDist - 3.2) * 1.4));
+      if (dropDist > 3.8) {
+        const dmg = Math.min(40, Math.floor((dropDist - 3.0) * 1.2));
         if (dmg > 0) this.applyDamage(dmg, 'Fell from a high place');
       }
     }
@@ -2068,11 +2201,11 @@ export class CraftfieldEngine {
         }
       }
 
-      // Steady time-based hunger metabolism (drains over time even when idle, faster when moving/sprinting)
+      // Steady time-based hunger metabolism (drains over time even when idle, faster when moving/swimming/sprinting)
       const horizSpeedNow = Math.hypot(this.vel.x, this.vel.z);
       this.exhaustion += 0.12 * dt;
       if (horizSpeedNow > 0.5 && !this.flying) {
-        this.exhaustion += (sprinting ? 0.3 : 0.06) * dt;
+        this.exhaustion += (sprinting ? 0.3 : inWater ? 0.11 : 0.06) * dt;
       }
 
       if (this.exhaustion >= 1.8) {
@@ -2114,20 +2247,20 @@ export class CraftfieldEngine {
     }
 
     // Smooth sneak eye dip & sprint FOV kick
-    const targetEyeOff = this.sneaking ? -0.24 : 0;
+    const targetEyeOff = this.sneaking && !inWater ? -0.24 : 0;
     this.eyeOffsetSmooth += (targetEyeOff - this.eyeOffsetSmooth) * (1 - Math.exp(-14 * dt));
 
-    const targetFov = sprinting ? 78 : this.underwater ? 66 : 72;
+    const targetFov = this.underwater ? 66 : sprinting ? (inWater ? 74 : 78) : 72;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, 1 - Math.exp(-10 * dt));
       this.camera.updateProjectionMatrix();
     }
 
-    // Material-aware footsteps
+    // Material-aware footsteps & water swimming strokes
     const horizSpeed = Math.hypot(this.vel.x, this.vel.z);
-    if (this.onGround && horizSpeed > 0.7 && !this.flying) {
+    if ((this.onGround || inWater) && horizSpeed > 0.7 && !this.flying) {
       this.stepAccum += horizSpeed * dt;
-      if (this.stepAccum >= 2.15) {
+      if (this.stepAccum >= (inWater ? 2.35 : 2.15)) {
         this.stepAccum = 0;
         const under = this.world.getBlock(this.pos.x, this.pos.y - 0.2, this.pos.z);
         this.audio.playStep(inWater ? 'water' : BLOCKS[under]?.sound ?? 'grass');
@@ -2188,6 +2321,40 @@ export class CraftfieldEngine {
 
     for (const [cx, cz] of dirtyMap.values()) {
       this.rebuildChunk(cx, cz);
+    }
+  }
+
+  /** Simulates water gravity (falling into open spaces) and lateral spreading */
+  private updateWaterFlow(dt: number) {
+    if (this.waterSoundCooldown > 0) {
+      this.waterSoundCooldown = Math.max(0, this.waterSoundCooldown - dt);
+    }
+    this.waterFlowTimer += dt;
+    if (this.waterFlowTimer < 0.13) return;
+    this.waterFlowTimer = 0;
+
+    const { dirtyChunks, flowedPoints } = this.world.stepWaterFlow(48);
+    if (dirtyChunks.length === 0) return;
+
+    for (const [cx, cz] of dirtyChunks) {
+      this.rebuildChunk(cx, cz);
+    }
+
+    if (flowedPoints.length > 0) {
+      let playedNearbySound = false;
+      const sampleStep = Math.max(1, Math.floor(flowedPoints.length / 4));
+      for (let i = 0; i < flowedPoints.length; i += sampleStep) {
+        const [fx, fy, fz] = flowedPoints[i];
+        const dist = Math.hypot(this.pos.x - (fx + 0.5), this.pos.y - fy, this.pos.z - (fz + 0.5));
+        if (dist < 22) {
+          this.particles.burst(fx, fy + 0.45, fz, '#60b6ff', 3, 0.35);
+          if (!playedNearbySound && dist < 16 && this.waterSoundCooldown <= 0) {
+            this.audio.playSplash();
+            this.waterSoundCooldown = 0.65;
+            playedNearbySound = true;
+          }
+        }
+      }
     }
   }
 
@@ -2530,6 +2697,7 @@ export class CraftfieldEngine {
         this.updatePlayerPhysics(dt);
         this.updateTargetingAndMining(dt);
         this.updateCropGrowth(dt);
+        this.updateWaterFlow(dt);
         const canHarmPlayer = this.mode === 'survival';
         this.wildlife.update(dt, this.world, this.pos.x, this.pos.y, this.pos.z, canHarmPlayer, {
           onPlayerMeleeHit: (damage, knockX, knockZ, mobName, mobKind) => {

@@ -32,6 +32,8 @@ export class VoxelWorld {
   public edits: Record<string, number> = {};
   public lightSources: Map<string, [number, number, number]> = new Map();
   public growableBlocks: Map<string, [number, number, number]> = new Map();
+  private waterSpreadDist: Map<string, number> = new Map();
+  private activeWaterQueue: Map<string, [number, number, number]> = new Map();
   public spawnPoint: [number, number, number] = [5.5, 24, 13.5];
   public chimneyTop: [number, number, number] | null = null;
 
@@ -58,6 +60,16 @@ export class VoxelWorld {
         const z = Number(sz);
         if (!Number.isNaN(x) && !Number.isNaN(y) && !Number.isNaN(z)) {
           this.setBlockRaw(x, y, z, blockId as BlockId);
+        }
+      }
+      // Resume any water flow around saved edits
+      for (const key of Object.keys(savedEdits)) {
+        const [sx, sy, sz] = key.split(',');
+        const x = Number(sx);
+        const y = Number(sy);
+        const z = Number(sz);
+        if (!Number.isNaN(x) && !Number.isNaN(y) && !Number.isNaN(z)) {
+          this.scheduleWaterAround(x, y, z);
         }
       }
     }
@@ -160,14 +172,15 @@ export class VoxelWorld {
     }
   }
 
-  public setBlock(x: number, y: number, z: number, id: BlockId): [number, number][] {
-    const ix = Math.floor(x);
-    const iy = Math.floor(y);
-    const iz = Math.floor(z);
+  private applyBlockEdit(ix: number, iy: number, iz: number, id: BlockId): [number, number][] {
     if (!this.setBlockRaw(ix, iy, iz, id)) return [];
 
     const key = `${ix},${iy},${iz}`;
     this.edits[key] = id;
+
+    if (id !== BlockId.Water) {
+      this.waterSpreadDist.delete(key);
+    }
 
     if (BLOCKS[id]?.lightSource) {
       this.lightSources.set(key, [ix + 0.5, iy + 0.5, iz + 0.5]);
@@ -200,6 +213,166 @@ export class VoxelWorld {
       ([nx, nz]) =>
         nx >= -CHUNK_RADIUS && nx <= CHUNK_RADIUS && nz >= -CHUNK_RADIUS && nz <= CHUNK_RADIUS,
     );
+  }
+
+  public setBlock(x: number, y: number, z: number, id: BlockId): [number, number][] {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const iz = Math.floor(z);
+    if (id === BlockId.Water) {
+      this.waterSpreadDist.delete(`${ix},${iy},${iz}`);
+    }
+    const dirty = this.applyBlockEdit(ix, iy, iz, id);
+    if (dirty.length > 0) {
+      this.scheduleWaterAround(ix, iy, iz);
+    }
+    return dirty;
+  }
+
+  private enqueueWaterCell(x: number, y: number, z: number) {
+    if (
+      y < 1 ||
+      y >= WORLD_HEIGHT ||
+      x <= MIN_WORLD_X ||
+      x >= MAX_WORLD_X ||
+      z <= MIN_WORLD_Z ||
+      z >= MAX_WORLD_Z
+    ) {
+      return;
+    }
+    this.activeWaterQueue.set(`${x},${y},${z}`, [x, y, z]);
+  }
+
+  public scheduleWaterAround(x: number, y: number, z: number) {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const iz = Math.floor(z);
+    this.enqueueWaterCell(ix, iy, iz);
+    this.enqueueWaterCell(ix + 1, iy, iz);
+    this.enqueueWaterCell(ix - 1, iy, iz);
+    this.enqueueWaterCell(ix, iy + 1, iz);
+    this.enqueueWaterCell(ix, iy - 1, iz);
+    this.enqueueWaterCell(ix, iy, iz + 1);
+    this.enqueueWaterCell(ix, iy, iz - 1);
+  }
+
+  private canWaterReplace(id: BlockId): boolean {
+    return id === BlockId.Air || Boolean(BLOCKS[id]?.crossPlant);
+  }
+
+  /**
+   * Simulates water gravity (falling down into open cavities) and lateral spreading (up to 6 blocks),
+   * plus clean stream draining when a source channel is blocked.
+   */
+  public stepWaterFlow(maxOps = 44): {
+    dirtyChunks: [number, number][];
+    flowedPoints: [number, number, number][];
+  } {
+    if (this.activeWaterQueue.size === 0) {
+      return { dirtyChunks: [], flowedPoints: [] };
+    }
+
+    const MAX_WATER_SPREAD = 6;
+    const dirtyMap = new Map<string, [number, number]>();
+    const flowedPoints: [number, number, number][] = [];
+    const addDirty = (list: [number, number][]) => {
+      for (const [cx, cz] of list) dirtyMap.set(`${cx},${cz}`, [cx, cz]);
+    };
+
+    const batch: [string, [number, number, number]][] = [];
+    for (const entry of this.activeWaterQueue.entries()) {
+      batch.push(entry);
+      if (batch.length >= maxOps) break;
+    }
+    for (const [k] of batch) {
+      this.activeWaterQueue.delete(k);
+    }
+
+    const cardinals: [number, number][] = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+
+    for (const [key, [wx, wy, wz]] of batch) {
+      const cur = this.getBlock(wx, wy, wz);
+      if (cur !== BlockId.Water) continue;
+
+      const dist = this.waterSpreadDist.get(key) ?? 0;
+
+      // 1. Drain check for non-source flowing/falling water if its feeder was blocked
+      if (dist !== 0) {
+        const fedFromAbove = this.getBlock(wx, wy + 1, wz) === BlockId.Water;
+        let fedHoriz = false;
+        if (!fedFromAbove && dist > 0) {
+          for (const [dx, dz] of cardinals) {
+            const nx = wx + dx;
+            const nz = wz + dz;
+            if (this.getBlock(nx, wy, nz) === BlockId.Water) {
+              const nbDist = this.waterSpreadDist.get(`${nx},${wy},${nz}`) ?? 0;
+              if (nbDist < dist) {
+                fedHoriz = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!fedFromAbove && !fedHoriz) {
+          addDirty(this.applyBlockEdit(wx, wy, wz, BlockId.Air));
+          this.scheduleWaterAround(wx, wy, wz);
+          continue;
+        }
+      }
+
+      // 2. Gravity first: pour straight downward into empty/washable space above Bedrock
+      if (wy > 1) {
+        const below = this.getBlock(wx, wy - 1, wz);
+        if (this.canWaterReplace(below)) {
+          this.waterSpreadDist.set(`${wx},${wy - 1},${wz}`, -1); // Falling water column
+          addDirty(this.applyBlockEdit(wx, wy - 1, wz, BlockId.Water));
+          this.scheduleWaterAround(wx, wy - 1, wz);
+          flowedPoints.push([wx, wy - 1, wz]);
+          continue;
+        }
+        // Do not pancake sideways in midair while pouring into a falling water column below
+        if (below === BlockId.Water && this.waterSpreadDist.get(`${wx},${wy - 1},${wz}`) === -1) {
+          continue;
+        }
+      }
+
+      // 3. Lateral spread across horizontal neighbors when supported below (or standing on lake/source water)
+      const spreadPower = Math.max(0, dist);
+      if (spreadPower < MAX_WATER_SPREAD) {
+        const nextDist = spreadPower + 1;
+        for (const [dx, dz] of cardinals) {
+          const nx = wx + dx;
+          const nz = wz + dz;
+          if (nx <= MIN_WORLD_X || nx >= MAX_WORLD_X || nz <= MIN_WORLD_Z || nz >= MAX_WORLD_Z) {
+            continue;
+          }
+          const nb = this.getBlock(nx, wy, nz);
+          const nKey = `${nx},${wy},${nz}`;
+          if (this.canWaterReplace(nb)) {
+            this.waterSpreadDist.set(nKey, nextDist);
+            addDirty(this.applyBlockEdit(nx, wy, nz, BlockId.Water));
+            this.scheduleWaterAround(nx, wy, nz);
+            flowedPoints.push([nx, wy, nz]);
+          } else if (nb === BlockId.Water) {
+            const existingDist = this.waterSpreadDist.get(nKey) ?? 0;
+            if (existingDist > nextDist) {
+              this.waterSpreadDist.set(nKey, nextDist);
+              this.enqueueWaterCell(nx, wy, nz);
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      dirtyChunks: Array.from(dirtyMap.values()),
+      flowedPoints,
+    };
   }
 
   public getSurfaceHeight(x: number, z: number): number {

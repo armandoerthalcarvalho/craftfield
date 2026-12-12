@@ -285,7 +285,7 @@ export const BLOCKS: Record<BlockId, BlockDefinition> = {
     tiles: { top: [2, 1], side: [2, 1], bottom: [2, 1] },
     drops: BlockId.Air,
     particleColor: '#3782c8',
-    placeable: false,
+    placeable: true,
     category: 'nature',
   },
   [BlockId.Glass]: {
