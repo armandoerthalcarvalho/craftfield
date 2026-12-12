@@ -7,8 +7,10 @@ import {
   DroppedItemManager,
   FirstPersonViewmodel,
   MeadowFireflies,
+  MobActor,
   MobHitInfo,
   PrimedTntManager,
+  ProjectileManager,
   VoxelClouds,
   WildlifeManager,
 } from './entities';
@@ -67,6 +69,7 @@ export interface HudSnapshot {
   inventory: Record<number, number>;
   targetBlockName: string | null;
   targetMobName: string | null;
+  targetMobHostile: boolean;
   targetMobHp: number;
   targetMobMaxHp: number;
   targetIsTnt: boolean;
@@ -76,6 +79,7 @@ export interface HudSnapshot {
   blocksMined: number;
   seed: number;
   toastText: string | null;
+  deathCause: string | null;
   webglLost: boolean;
 }
 
@@ -102,6 +106,10 @@ const _daySun = new THREE.Color('#fff5dd');
 const _sunsetSun = new THREE.Color('#ffa860');
 const _moonSun = new THREE.Color('#8ba8e0');
 const _underwaterSky = new THREE.Color('#1a5276');
+const _hemiSkyDay = new THREE.Color('#a6d8ff');
+const _hemiGroundDay = new THREE.Color('#5c634b');
+const _cloudDay = new THREE.Color('#ffffff');
+const _cloudSunset = new THREE.Color('#ffd0a6');
 const _lookDir = new THREE.Vector3();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
@@ -163,6 +171,7 @@ export class CraftfieldEngine {
   private particles: BlockParticlePool;
   private clouds: VoxelClouds;
   private tntManager: PrimedTntManager;
+  private projectiles: ProjectileManager;
   public readonly audio = new VoxelAudio();
 
   // Selection outline + mining crack overlay
@@ -218,6 +227,7 @@ export class CraftfieldEngine {
   private blocksMined = 0;
   private toastText: string | null = null;
   private toastTimer = 0;
+  private deathCause: string | null = null;
   private webglLost = false;
   private undoStack: UndoEntry[] = [];
 
@@ -233,6 +243,8 @@ export class CraftfieldEngine {
   private mineTickAccum = 0;
   private creativeBreakCooldown = 0;
   private attackCooldown = 0;
+  private bowCooldown = 0;
+  private playerHurtCooldown = 0;
   private placeCooldown = 0;
   private justRequestedLockAt = 0;
 
@@ -397,6 +409,9 @@ export class CraftfieldEngine {
     this.foliageMaterial = new THREE.MeshStandardMaterial({
       map: this.textures.albedoAtlas,
       roughnessMap: this.textures.roughnessAtlas,
+      emissiveMap: this.textures.emissiveAtlas,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 1.4,
       vertexColors: true,
       roughness: 0.92,
       metalness: 0.0,
@@ -475,6 +490,9 @@ export class CraftfieldEngine {
 
     this.tntManager = new PrimedTntManager();
     this.scene.add(this.tntManager.group);
+
+    this.projectiles = new ProjectileManager();
+    this.scene.add(this.projectiles.group);
 
     // 8. Load saved world or create default valley (Survival default so mining, drops, hunger & combat shine immediately!)
     const saved = loadSavedWorld();
@@ -577,6 +595,21 @@ export class CraftfieldEngine {
       ctx.fillRect(hx - 2.5, hy - 2.5, 5, 5);
     }
 
+    // Wildlife & Hostile Mob radar dots
+    if (this.wildlife) {
+      for (const dot of this.wildlife.getRadarDots()) {
+        const mdx = dot.x - px;
+        const mdz = dot.z - pz;
+        if (Math.abs(mdx) > radiusBlocks || Math.abs(mdz) > radiusBlocks) continue;
+        const mx = (mdx + radiusBlocks + 0.5) * cellW;
+        const my = (mdz + radiusBlocks + 0.5) * cellH;
+        ctx.fillStyle = '#10141a';
+        ctx.fillRect(mx - 2.2, my - 2.2, 4.4, 4.4);
+        ctx.fillStyle = dot.hostile ? '#ef4444' : '#f7f3e3';
+        ctx.fillRect(mx - 1.5, my - 1.5, 3, 3);
+      }
+    }
+
     // Player heading chevron at center
     ctx.save();
     ctx.translate(w / 2, h / 2);
@@ -633,8 +666,10 @@ export class CraftfieldEngine {
     }
     this.chunkMeshes.clear();
     this.tntManager.clear();
+    this.projectiles.clear();
     this.droppedItems.clear();
     this.undoStack = [];
+    this.deathCause = null;
 
     if (this.wildlife) {
       this.scene.remove(this.wildlife.group);
@@ -674,7 +709,7 @@ export class CraftfieldEngine {
     ) {
       this.pos.set(state.playerPos[0], state.playerPos[1], state.playerPos[2]);
     } else {
-      this.pos.set(...this.world.spawnPoint);
+      this.pos.set(...this.getSafeSpawnPosition());
     }
     if (this.collidesAt(this.pos.x, this.pos.y, this.pos.z)) {
       const safeY = this.world.getSurfaceHeight(this.pos.x, this.pos.z) + 1.0;
@@ -683,12 +718,37 @@ export class CraftfieldEngine {
     this.vel.set(0, 0, 0);
     this.yaw = state.playerYaw ?? -0.45;
     this.pitch = state.playerPitch ?? -0.15;
-    this.health = Math.max(2, Math.min(this.maxHealth, state.health ?? this.maxHealth));
-    this.hunger = Math.max(0, Math.min(this.maxHunger, state.hunger ?? this.maxHunger));
+    const savedHp = typeof state.health === 'number' ? state.health : this.maxHealth;
+    this.health = savedHp <= 0 ? this.maxHealth : Math.min(this.maxHealth, savedHp);
+    this.hunger =
+      typeof state.hunger === 'number'
+        ? Math.max(0, Math.min(this.maxHunger, state.hunger))
+        : this.maxHunger;
     this.exhaustion = 0;
+    this.starveTimer = 0;
     this.oxygen = this.maxOxygen;
+    this.playerHurtCooldown = 0;
     this.flying = false;
     this.viewmodel.setHeldItem(this.hotbar[this.selectedSlot]);
+  }
+
+  private hasItem(id: BlockId): boolean {
+    if (id === BlockId.Air) return false;
+    return this.mode === 'creative' || (this.inventory[id] ?? 0) > 0;
+  }
+
+  private getSafeSpawnPosition(): [number, number, number] {
+    const [sx, sy, sz] = this.world.spawnPoint;
+    if (!this.collidesAt(sx, sy, sz)) {
+      return [sx, sy, sz];
+    }
+    for (let dy = 1; dy <= 16; dy++) {
+      if (!this.collidesAt(sx, sy + dy, sz)) {
+        return [sx, sy + dy, sz];
+      }
+    }
+    const surfaceY = Math.max(this.world.getSurfaceHeight(sx, sz) + 1.0, WATER_LEVEL + 2);
+    return [sx, surfaceY, sz];
   }
 
   private rebuildChunk(cx: number, cz: number) {
@@ -742,9 +802,10 @@ export class CraftfieldEngine {
     this.audio.unlock();
     this.screen = 'playing';
     this.viewmodel.group.visible = true;
-    this.health = Math.max(2, this.health || this.maxHealth);
-    this.hunger = Math.max(4, this.hunger || this.maxHunger);
+    if (this.health <= 0) this.health = this.maxHealth;
+    this.hunger = Math.max(0, Math.min(this.maxHunger, this.hunger));
     this.oxygen = this.maxOxygen;
+    this.deathCause = null;
     this.justRequestedLockAt = performance.now();
     this.requestPointerLockSafe();
     this.emitHud();
@@ -783,23 +844,29 @@ export class CraftfieldEngine {
   }
 
   public respawnPlayer() {
-    this.pos.set(...this.world.spawnPoint);
+    this.pos.set(...this.getSafeSpawnPosition());
     this.vel.set(0, 0, 0);
     this.health = this.maxHealth;
     this.hunger = this.maxHunger;
     this.exhaustion = 0;
+    this.starveTimer = 0;
     this.oxygen = this.maxOxygen;
     this.damageFlash = 0;
+    this.deathCause = null;
+    this.playerHurtCooldown = 1.0;
     this.flying = false;
+    this.tntManager.clear();
+    this.projectiles.clear();
     this.screen = 'playing';
     this.viewmodel.group.visible = true;
+    this.persistNow();
     this.justRequestedLockAt = performance.now();
     this.requestPointerLockSafe();
     this.emitHud();
   }
 
   public teleportHome() {
-    this.pos.set(...this.world.spawnPoint);
+    this.pos.set(...this.getSafeSpawnPosition());
     this.vel.set(0, 0, 0);
     this.pushToast('Returned to Homestead');
     this.emitHud();
@@ -844,6 +911,10 @@ export class CraftfieldEngine {
 
   public assignHotbarBlock(slotIndex: number, blockId: BlockId) {
     if (slotIndex < 0 || slotIndex > 8) return;
+    if (this.mode === 'survival' && !this.hasItem(blockId)) {
+      this.pushToast(`Craft or gather ${BLOCKS[blockId]?.name ?? 'item'} first`);
+      return;
+    }
     this.hotbar[slotIndex] = blockId;
     if (slotIndex === this.selectedSlot) {
       this.viewmodel.setHeldItem(blockId);
@@ -864,10 +935,24 @@ export class CraftfieldEngine {
       }
     }
     this.inventory[recipe.output] = (this.inventory[recipe.output] ?? 0) + recipe.outputCount;
+
+    // Prefer an empty hotbar slot instead of overwriting the player's currently held weapon/tool
     if (!this.hotbar.includes(recipe.output)) {
-      this.hotbar[this.selectedSlot] = recipe.output;
-      this.viewmodel.setHeldItem(recipe.output);
+      let targetIdx = this.hotbar.findIndex((id) => {
+        const d = BLOCKS[id];
+        return !d?.isTool && (this.inventory[id] ?? 0) <= 0;
+      });
+      if (targetIdx === -1) {
+        targetIdx = this.hotbar.findIndex((id) => (this.inventory[id] ?? 0) <= 0);
+      }
+      if (targetIdx !== -1) {
+        this.hotbar[targetIdx] = recipe.output;
+        if (targetIdx === this.selectedSlot) {
+          this.viewmodel.setHeldItem(recipe.output);
+        }
+      }
     }
+
     this.addXp(recipe.xpReward);
     this.audio.playCraft();
     this.pushToast(`Crafted ${recipe.outputCount}× ${recipe.name}`);
@@ -897,6 +982,10 @@ export class CraftfieldEngine {
     this.exitPointerLockSafe();
     this.screen = 'title';
     this.photoMode = false;
+    this.damageFlash = 0;
+    this.underwater = false;
+    this.tntManager.clear();
+    this.projectiles.clear();
     this.viewmodel.group.visible = false;
     this.highlightBox.visible = false;
     this.crackMesh.visible = false;
@@ -930,7 +1019,7 @@ export class CraftfieldEngine {
 
   private persistNow() {
     saveWorldState({
-      version: 3,
+      version: 4,
       seed: this.seed,
       preset: this.preset,
       mode: this.mode,
@@ -1045,8 +1134,9 @@ export class CraftfieldEngine {
       this.pushToast(this.flying ? 'Flight Enabled' : 'Flight Disabled');
     }
 
+    // F key NEVER ignites TNT (allowTntIgnite = false); only Right-Click or X ignites TNT!
     if (e.code === 'KeyF' && !e.repeat) {
-      this.trySecondaryAction();
+      this.trySecondaryAction(false);
     }
 
     if (e.code === 'KeyX' && !e.repeat) {
@@ -1122,9 +1212,9 @@ export class CraftfieldEngine {
 
     if (e.button === 0) {
       if (e.shiftKey) {
-        this.trySecondaryAction();
+        this.trySecondaryAction(true);
       } else if (this.tryAttackMob()) {
-        // Attacked a targeted animal!
+        // Attacked a targeted mob!
       } else {
         this.isMiningHeld = true;
         if (this.mode === 'creative') {
@@ -1132,10 +1222,10 @@ export class CraftfieldEngine {
         }
       }
     } else if (e.button === 2) {
-      this.trySecondaryAction();
+      this.trySecondaryAction(true);
     } else if (e.button === 1 && this.currentTarget) {
       const picked = this.currentTarget.block;
-      if (BLOCKS[picked]?.placeable) {
+      if (BLOCKS[picked]?.placeable && this.hasItem(picked)) {
         this.hotbar[this.selectedSlot] = picked;
         this.viewmodel.setHeldItem(picked);
         this.pushToast(`Picked ${BLOCKS[picked].name}`);
@@ -1144,17 +1234,20 @@ export class CraftfieldEngine {
   }
 
   private handleMouseUp(e: MouseEvent) {
-    // Free-cursor fallback tap (< 5px drag, and not right after lock acquisition) triggers clean attack/mine/place
+    // Free-cursor fallback tap (< 5px drag, and not right after lock acquisition)
     if (this.isDraggingLook && !this.pointerLocked && this.screen === 'playing') {
       const dist = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
       const justLocked = performance.now() - this.justRequestedLockAt < 120;
       if (dist < 5 && this.dragMovedPx < 6 && !justLocked) {
         if (this.dragButton === 0) {
           if (!this.tryAttackMob()) {
-            this.tryInstantBreak();
+            const targetDef = this.currentTarget ? BLOCKS[this.currentTarget.block] : null;
+            if (this.mode === 'creative' || (targetDef && targetDef.hardness <= 0.2)) {
+              this.tryInstantBreak();
+            }
           }
         } else if (this.dragButton === 2) {
-          this.trySecondaryAction();
+          this.trySecondaryAction(true);
         }
       }
     }
@@ -1199,13 +1292,13 @@ export class CraftfieldEngine {
     this.emitHud();
   }
 
-  /** Left-click animal combat: knockback, crimson damage flash, meat/wool drops */
+  /** Left-click mob combat: knockback, crimson damage flash, meat/wool/monster loot drops */
   private tryAttackMob(): boolean {
     if (!this.currentMobTarget || this.attackCooldown > 0) return false;
     const hit = this.currentMobTarget;
     const heldId = this.hotbar[this.selectedSlot];
     const heldDef = BLOCKS[heldId];
-    const damage = heldDef?.attackDamage ?? 1;
+    const damage = this.hasItem(heldId) && heldDef?.attackDamage ? heldDef.attackDamage : 1;
 
     _euler.set(this.pitch, this.yaw, 0, 'YXZ');
     _lookDir.set(0, 0, -1).applyEuler(_euler).normalize();
@@ -1221,7 +1314,7 @@ export class CraftfieldEngine {
     this.hitstopTimer = 0.025;
 
     if (this.mode === 'survival') {
-      this.exhaustion += 0.16;
+      this.exhaustion += 0.18;
     }
 
     if (result.killed) {
@@ -1229,7 +1322,7 @@ export class CraftfieldEngine {
       for (const dropId of result.drops) {
         this.droppedItems.spawn(dropId, result.x, result.y, result.z, 1);
       }
-      this.addXp(3);
+      this.addXp(result.xp || 3);
       this.currentMobTarget = null;
     }
 
@@ -1319,7 +1412,7 @@ export class CraftfieldEngine {
     }
 
     if (this.mode === 'survival') {
-      this.exhaustion += 0.14;
+      this.exhaustion += 0.16;
     }
 
     // Always spawn physical 3D collectible drops when mining blocks!
@@ -1331,17 +1424,19 @@ export class CraftfieldEngine {
     this.emitHud();
   }
 
-  /** Right-click / F: eat food, till soil with Hoe, plant seeds/saplings/flowers, craft, ignite TNT, or place blocks */
-  private trySecondaryAction() {
+  /**
+   * Right-click / F: eat food, fire bow, fertilize crops with Bone Meal, open Crafting Table / Furnace,
+   * ignite TNT (ONLY when allowTntIgnite is true — F key NEVER blows up TNT!), till soil, plant seeds, or place blocks.
+   */
+  private trySecondaryAction(allowTntIgnite = true) {
     if (this.placeCooldown > 0) return;
 
     const heldId = this.hotbar[this.selectedSlot];
     const heldDef = BLOCKS[heldId];
 
-    // 1. Eating food restores Hunger & Health
+    // 1. Eating food restores Hunger & Health and clears starvation timer immediately!
     if (heldDef?.foodValue) {
-      const hasStock = this.mode === 'creative' || (this.inventory[heldId] ?? 0) > 0;
-      if (!hasStock) {
+      if (!this.hasItem(heldId)) {
         this.pushToast(`Out of ${heldDef.name}`);
         this.placeCooldown = 0.25;
         return;
@@ -1351,12 +1446,19 @@ export class CraftfieldEngine {
         this.placeCooldown = 0.35;
         return;
       }
+      const prevHunger = this.hunger;
       this.hunger = Math.min(this.maxHunger, this.hunger + heldDef.foodValue);
+      this.starveTimer = 0;
+      this.exhaustion = 0;
+      const healAmt = heldDef.healValue ?? 2;
       if (this.health < this.maxHealth) {
-        this.health = Math.min(this.maxHealth, this.health + 2);
+        this.health = Math.min(this.maxHealth, this.health + healAmt);
       }
       if (this.mode === 'survival') {
         this.inventory[heldId] = Math.max(0, (this.inventory[heldId] ?? 0) - 1);
+        if (heldId === BlockId.RottenFlesh && Math.random() < 0.35) {
+          this.exhaustion += 1.1;
+        }
       }
       this.audio.playEat();
       this.viewmodel.triggerEat();
@@ -1370,13 +1472,45 @@ export class CraftfieldEngine {
         8,
         0.5,
       );
-      this.pushToast(`Ate ${heldDef.name}`);
-      this.placeCooldown = 0.42;
+      const gained = this.hunger - prevHunger;
+      this.pushToast(gained > 0 ? `Ate ${heldDef.name} (+${gained} Food)` : `Ate ${heldDef.name}`);
+      this.placeCooldown = 0.4;
       this.emitHud();
       return;
     }
 
-    // 2. If not looking directly at a block, greet nearby wildlife
+    // 2. Hunting Bow shoots physical 3D arrows!
+    if (heldDef?.toolKind === 'bow') {
+      if (this.bowCooldown > 0) return;
+      if (!this.hasItem(BlockId.Bow)) {
+        this.pushToast('Craft a Hunting Bow first');
+        this.placeCooldown = 0.25;
+        return;
+      }
+      if (this.mode === 'survival' && (this.inventory[BlockId.Arrow] ?? 0) <= 0) {
+        this.pushToast('Out of Arrows — craft more at Workbench');
+        this.placeCooldown = 0.3;
+        return;
+      }
+      _euler.set(this.pitch, this.yaw, 0, 'YXZ');
+      _lookDir.set(0, 0, -1).applyEuler(_euler).normalize();
+      const ox = this.pos.x + _lookDir.x * 0.65;
+      const oy = this.pos.y + EYE_HEIGHT + this.eyeOffsetSmooth - 0.08 + _lookDir.y * 0.4;
+      const oz = this.pos.z + _lookDir.z * 0.65;
+      this.projectiles.spawnArrow(ox, oy, oz, _lookDir.x, _lookDir.y, _lookDir.z, 26, true, 6);
+      if (this.mode === 'survival') {
+        this.inventory[BlockId.Arrow] = Math.max(0, (this.inventory[BlockId.Arrow] ?? 0) - 1);
+        this.exhaustion += 0.1;
+      }
+      this.audio.playBowShoot();
+      this.viewmodel.triggerSwing(false);
+      this.bowCooldown = 0.36;
+      this.placeCooldown = 0.22;
+      this.emitHud();
+      return;
+    }
+
+    // 3. If not looking directly at a block, greet nearby passive wildlife
     if (!this.currentTarget) {
       const greeted = this.wildlife.interactNear(this.pos.x, this.pos.y, this.pos.z);
       if (greeted) {
@@ -1389,22 +1523,74 @@ export class CraftfieldEngine {
 
     const hit = this.currentTarget;
 
-    // 3. Right-clicking a Crafting Table opens the Workbench!
-    if (hit.block === BlockId.CraftingTable && !this.sneaking) {
+    // 4. Bone Meal instantly matures Wheat or grows Oak Saplings into full trees!
+    if (heldId === BlockId.BoneMeal) {
+      if (!this.hasItem(BlockId.BoneMeal)) {
+        this.pushToast('Out of Bone Meal');
+        return;
+      }
+      if (hit.block === BlockId.Wheat0 || hit.block === BlockId.Wheat1) {
+        const dirty = this.world.setBlock(hit.x, hit.y, hit.z, BlockId.Wheat2);
+        for (const [cx, cz] of dirty) this.rebuildChunk(cx, cz);
+        if (this.mode === 'survival') {
+          this.inventory[BlockId.BoneMeal] = Math.max(0, (this.inventory[BlockId.BoneMeal] ?? 0) - 1);
+        }
+        this.particles.burst(hit.x, hit.y + 0.3, hit.z, '#52e068', 12, 0.7);
+        this.audio.playBoneMeal();
+        this.viewmodel.triggerSwing(false);
+        this.placeCooldown = 0.22;
+        this.pushToast('Wheat ripened!');
+        this.emitHud();
+        return;
+      }
+      if (hit.block === BlockId.OakSapling) {
+        const dirty = this.world.growOakTree(hit.x, hit.y, hit.z);
+        for (const [cx, cz] of dirty) this.rebuildChunk(cx, cz);
+        if (this.mode === 'survival') {
+          this.inventory[BlockId.BoneMeal] = Math.max(0, (this.inventory[BlockId.BoneMeal] ?? 0) - 1);
+        }
+        this.particles.burst(hit.x, hit.y + 2, hit.z, '#52e068', 18, 1.2);
+        this.audio.playBoneMeal();
+        this.audio.playTreeGrow();
+        this.viewmodel.triggerSwing(false);
+        this.placeCooldown = 0.25;
+        this.pushToast('Oak Tree grown!');
+        this.emitHud();
+        return;
+      }
+      this.pushToast('Use Bone Meal on Wheat or Oak Saplings');
+      this.placeCooldown = 0.3;
+      return;
+    }
+
+    // 5. Right-clicking / F on Crafting Table or Stone Furnace opens the Workbench!
+    if ((hit.block === BlockId.CraftingTable || hit.block === BlockId.Furnace) && !this.sneaking) {
       this.toggleInventory();
       this.placeCooldown = 0.25;
       return;
     }
 
-    // 4. Right-clicking TNT ignites it!
+    // 6. Right-clicking TNT ignites it (ONLY when allowTntIgnite is true — F NEVER blows up TNT!)
     if (hit.block === BlockId.TNT && !this.sneaking) {
-      this.igniteTnt(hit.x, hit.y, hit.z);
-      this.placeCooldown = 0.25;
-      return;
+      if (allowTntIgnite) {
+        this.igniteTnt(hit.x, hit.y, hit.z);
+        this.placeCooldown = 0.25;
+        return;
+      }
+      // Pressing F while looking at TNT will never detonate it!
+      if (!heldDef?.placeable) {
+        this.pushToast('F is safe — use Right-Click or X to ignite TNT');
+        this.placeCooldown = 0.35;
+        return;
+      }
     }
 
-    // 5. Iron Hoe tills Grass / Dirt into moist Farmland!
+    // 7. Iron Hoe tills Grass / Dirt into moist Farmland!
     if (heldDef?.toolKind === 'hoe') {
+      if (!this.hasItem(heldId)) {
+        this.pushToast(`Craft ${heldDef.name} first`);
+        return;
+      }
       if (hit.block === BlockId.Grass || hit.block === BlockId.Dirt) {
         const above = this.world.getBlock(hit.x, hit.y + 1, hit.z);
         if (above === BlockId.Air || above === BlockId.TallGrass) {
@@ -1429,9 +1615,9 @@ export class CraftfieldEngine {
       return;
     }
 
-    // 6. Planting Wheat Seeds onto Farmland (or auto-tilling Grass/Dirt for effortless farming!)
+    // 8. Planting Wheat Seeds onto Farmland (or auto-tilling Grass/Dirt for effortless farming!)
     if (heldDef?.plantsBlock) {
-      if (this.mode === 'survival' && (this.inventory[heldId] ?? 0) <= 0) {
+      if (!this.hasItem(heldId)) {
         this.pushToast(`Out of ${heldDef.name}`);
         return;
       }
@@ -1474,22 +1660,30 @@ export class CraftfieldEngine {
       }
     }
 
-    // 7. Place held block or plant (Sapling, Poppy, Dandelion, TallGrass)
+    // 9. Place held block or plant (Sapling, Poppy, Dandelion, Torch, TallGrass)
     const blockToPlace = heldId;
     const def = heldDef;
     if (!def || !def.placeable) return;
 
-    if (hit.nx === 0 && hit.ny === 0 && hit.nz === 0) return;
-
-    if (this.mode === 'survival' && (this.inventory[blockToPlace] ?? 0) <= 0) {
+    if (!this.hasItem(blockToPlace)) {
       this.pushToast(`Out of ${def.name}`);
       return;
     }
 
-    const px = hit.x + hit.nx;
-    const py = hit.y + hit.ny;
-    const pz = hit.z + hit.nz;
+    // Placing onto TallGrass replaces it directly instead of floating awkwardly beside it
+    const replaceTallGrass = hit.block === BlockId.TallGrass && blockToPlace !== BlockId.TallGrass;
+    if (!replaceTallGrass && hit.nx === 0 && hit.ny === 0 && hit.nz === 0) return;
+
+    const px = replaceTallGrass ? hit.x : hit.x + hit.nx;
+    const py = replaceTallGrass ? hit.y : hit.y + hit.ny;
+    const pz = replaceTallGrass ? hit.z : hit.z + hit.nz;
     if (!this.world.inBounds(px, py, pz)) return;
+
+    // Never overwrite existing solid blocks
+    const existing = this.world.getBlock(px, py, pz);
+    if (existing !== BlockId.Air && existing !== BlockId.Water && existing !== BlockId.TallGrass) {
+      return;
+    }
 
     // Enforce soil requirement for saplings & flowers
     if (def.requiresSoil) {
@@ -1513,9 +1707,8 @@ export class CraftfieldEngine {
       if (overlapsPlayer) return;
     }
 
-    const prevBlock = this.world.getBlock(px, py, pz);
     if (this.mode === 'creative') {
-      this.undoStack.push({ x: px, y: py, z: pz, prevBlock });
+      this.undoStack.push({ x: px, y: py, z: pz, prevBlock: existing });
       if (this.undoStack.length > 40) this.undoStack.shift();
     }
 
@@ -1547,15 +1740,32 @@ export class CraftfieldEngine {
     this.pushToast('TNT Ignited — Stand Back!');
   }
 
-  private detonateTnt(cx: number, cy: number, cz: number) {
-    const radius = 3.5;
+  private detonateTnt(
+    cx: number,
+    cy: number,
+    cz: number,
+    cause = 'Blew up',
+    radius = 3.5,
+    playerMaxDmg = 11,
+  ) {
     const rCeil = Math.ceil(radius);
     const dirtySet = new Set<string>();
     const dirtyCoords: [number, number][] = [];
+    const chainTnts: [number, number, number][] = [];
 
     const ix0 = Math.floor(cx);
     const iy0 = Math.floor(cy);
     const iz0 = Math.floor(cz);
+
+    const markDirty = (chunks: [number, number][]) => {
+      for (const [ccx, ccz] of chunks) {
+        const k = `${ccx},${ccz}`;
+        if (!dirtySet.has(k)) {
+          dirtySet.add(k);
+          dirtyCoords.push([ccx, ccz]);
+        }
+      }
+    };
 
     for (let dx = -rCeil; dx <= rCeil; dx++) {
       for (let dy = -rCeil; dy <= rCeil; dy++) {
@@ -1566,39 +1776,63 @@ export class CraftfieldEngine {
           const by = iy0 + dy;
           const bz = iz0 + dz;
           const b = this.world.getBlock(bx, by, bz);
-          if (b === BlockId.Air || b === BlockId.Bedrock || b === BlockId.Water) continue;
+          if (b === BlockId.Air || b === BlockId.Water || BLOCKS[b]?.blastResistant) continue;
 
           if (b === BlockId.TNT) {
-            // Chain reaction!
-            this.igniteTnt(bx, by, bz, 0.55);
+            markDirty(this.world.setBlock(bx, by, bz, BlockId.Air));
+            chainTnts.push([bx, by, bz]);
             continue;
           }
 
-          const chunks = this.world.setBlock(bx, by, bz, BlockId.Air);
-          for (const [ccx, ccz] of chunks) {
-            const k = `${ccx},${ccz}`;
-            if (!dirtySet.has(k)) {
-              dirtySet.add(k);
-              dirtyCoords.push([ccx, ccz]);
-            }
+          markDirty(this.world.setBlock(bx, by, bz, BlockId.Air));
+          if (Math.random() < 0.3) {
+            this.spawnBlockDrops(bx, by, bz, b);
+          }
+
+          // Uproot floating soil-dependent crops/plants above blasted terrain
+          const above = this.world.getBlock(bx, by + 1, bz);
+          if (above !== BlockId.Air && BLOCKS[above]?.requiresSoil) {
+            markDirty(this.world.setBlock(bx, by + 1, bz, BlockId.Air));
+            this.spawnBlockDrops(bx, by + 1, bz, above);
           }
         }
       }
     }
 
     for (const [ccx, ccz] of dirtyCoords) this.rebuildChunk(ccx, ccz);
+    for (const [tx, ty, tz] of chainTnts) {
+      this.tntManager.spawn(tx, ty, tz, 0.55);
+    }
+    if (chainTnts.length > 0) this.audio.playFuse();
 
     this.particles.burst(cx - 0.5, cy - 0.5, cz - 0.5, '#ff8e3c', 28, 2.3);
     this.particles.burst(cx - 0.5, cy - 0.5, cz - 0.5, '#7c828a', 26, 2.0);
     this.audio.playExplosion();
     this.hitstopTimer = 0.045;
 
-    const playerDist = Math.hypot(this.pos.x - cx, this.pos.y + 1 - cy, this.pos.z - cz);
-    this.shakeIntensity = Math.min(0.28, Math.max(0.05, 1.1 / Math.max(1.5, playerDist)));
+    // Blast damage to nearby mobs (both passive & hostile)
+    const mobResults = this.wildlife.damageInRadius(cx, cy, cz, radius + 2.4, 16);
+    for (const mr of mobResults) {
+      if (mr.killed) {
+        for (const dropId of mr.drops) {
+          this.droppedItems.spawn(dropId, mr.x, mr.y, mr.z, 1);
+        }
+        this.addXp(mr.xp || 3);
+      }
+    }
 
-    if (this.mode === 'survival' && playerDist < 6.2) {
-      const dmg = Math.max(1, Math.round((6.2 - playerDist) * 1.1));
-      this.applyDamage(dmg);
+    const playerDist = Math.hypot(this.pos.x - cx, this.pos.y + 1 - cy, this.pos.z - cz);
+    this.shakeIntensity = Math.min(0.32, Math.max(0.05, 1.25 / Math.max(1.4, playerDist)));
+
+    const blastReach = radius + 3.0;
+    if (this.mode === 'survival' && playerDist < blastReach) {
+      const dmg = Math.max(2, Math.round(((blastReach - playerDist) / blastReach) * playerMaxDmg));
+      const kx = (this.pos.x - cx) / Math.max(0.4, playerDist);
+      const kz = (this.pos.z - cz) / Math.max(0.4, playerDist);
+      this.vel.x += kx * 7.5;
+      this.vel.z += kz * 7.5;
+      this.vel.y = Math.max(this.vel.y, 5.2);
+      this.applyDamage(dmg, cause);
     }
 
     this.syncDynamicLights();
@@ -1728,7 +1962,7 @@ export class CraftfieldEngine {
         this.wasFalling = false;
         this.audio.playJump();
         if (this.mode === 'survival') {
-          this.exhaustion += sprinting ? 0.3 : 0.14;
+          this.exhaustion += sprinting ? 0.32 : 0.18;
         }
       } else if (!groundedNow) {
         this.vel.y -= GRAVITY * dt;
@@ -1806,13 +2040,13 @@ export class CraftfieldEngine {
     if (landed && this.wasFalling && this.mode === 'survival') {
       const dropDist = this.fallStartY - this.pos.y;
       if (dropDist > 4.2) {
-        const dmg = Math.min(12, Math.floor((dropDist - 3.2) * 1.4));
-        if (dmg > 0) this.applyDamage(dmg);
+        const dmg = Math.min(14, Math.floor((dropDist - 3.2) * 1.4));
+        if (dmg > 0) this.applyDamage(dmg, 'Fell from a high place');
       }
     }
     if (landed) this.wasFalling = false;
 
-    // Underwater oxygen bubbles & Survival Hunger/Regen/Starvation
+    // Underwater oxygen bubbles & Survival Hunger (time-based drain + lethal starvation!)
     if (this.mode === 'survival') {
       if (this.underwater) {
         this.oxygenDrainAccum += dt;
@@ -1821,7 +2055,7 @@ export class CraftfieldEngine {
           if (this.oxygen > 0) {
             this.oxygen--;
           } else {
-            this.applyDamage(2);
+            this.applyDamage(2, 'Drowned underwater');
           }
           this.emitHud();
         }
@@ -1834,44 +2068,45 @@ export class CraftfieldEngine {
         }
       }
 
-      // Hunger exhaustion from movement & sprinting
+      // Steady time-based hunger metabolism (drains over time even when idle, faster when moving/sprinting)
       const horizSpeedNow = Math.hypot(this.vel.x, this.vel.z);
+      this.exhaustion += 0.12 * dt;
       if (horizSpeedNow > 0.5 && !this.flying) {
-        this.exhaustion += (sprinting ? 0.24 : 0.045) * dt;
+        this.exhaustion += (sprinting ? 0.3 : 0.06) * dt;
       }
 
-      if (this.exhaustion >= 2.2) {
-        this.exhaustion -= 2.2;
+      if (this.exhaustion >= 1.8) {
+        this.exhaustion -= 1.8;
         if (this.hunger > 0) {
           this.hunger = Math.max(0, this.hunger - 1);
           if (this.hunger === 4) {
             this.pushToast('Getting hungry — eat food to sprint!');
           } else if (this.hunger === 0) {
-            this.pushToast('Starving! Eat bread, apple, or roast meat.');
+            this.pushToast('Starving to death! Eat food now!');
           }
           this.emitHud();
         }
       }
 
-      // Natural health regen when well-fed (hunger >= 16)
-      if (this.hunger >= 16 && this.health < this.maxHealth && this.health > 0 && !this.underwater) {
+      // Natural health regen when well-fed (hunger >= 14)
+      if (this.hunger >= 14 && this.health < this.maxHealth && this.health > 0 && !this.underwater) {
         this.regenTimer += dt;
-        if (this.regenTimer >= 3.2) {
+        if (this.regenTimer >= 3.0) {
           this.regenTimer = 0;
           this.health = Math.min(this.maxHealth, this.health + 1);
-          this.exhaustion += 0.65;
+          this.exhaustion += 0.55;
           this.emitHud();
         }
       } else {
         this.regenTimer = 0;
       }
 
-      // Gentle starvation damage when hunger hits 0 (stops at 1 heart / 2 HP)
-      if (this.hunger === 0 && this.health > 2) {
+      // LETHAL starvation damage when food bar runs out (hunger === 0 -> drains HP all the way to 0 = Death!)
+      if (this.hunger === 0 && this.health > 0) {
         this.starveTimer += dt;
-        if (this.starveTimer >= 4.0) {
+        if (this.starveTimer >= 2.2) {
           this.starveTimer = 0;
-          this.applyDamage(1);
+          this.applyDamage(2, 'Starved to death');
         }
       } else {
         this.starveTimer = 0;
@@ -1900,16 +2135,19 @@ export class CraftfieldEngine {
     }
   }
 
-  private applyDamage(amount: number) {
+  private applyDamage(amount: number, cause = 'Died in the wild') {
+    if (this.screen !== 'playing' || amount <= 0) return;
     this.health = Math.max(0, this.health - amount);
     this.damageFlash = 0.85;
     this.shakeIntensity = Math.max(this.shakeIntensity, 0.14);
     this.audio.playHurt();
     if (this.health <= 0) {
+      this.deathCause = cause;
       this.screen = 'gameover';
       this.isMiningHeld = false;
       this.heldKeys.clear();
       this.exitPointerLockSafe();
+      this.persistNow();
     }
     this.emitHud();
   }
@@ -1956,6 +2194,8 @@ export class CraftfieldEngine {
   private updateTargetingAndMining(dt: number) {
     if (this.creativeBreakCooldown > 0) this.creativeBreakCooldown -= dt;
     if (this.attackCooldown > 0) this.attackCooldown -= dt;
+    if (this.bowCooldown > 0) this.bowCooldown -= dt;
+    if (this.playerHurtCooldown > 0) this.playerHurtCooldown -= dt;
     if (this.placeCooldown > 0) this.placeCooldown -= dt;
 
     _euler.set(this.pitch, this.yaw, 0, 'YXZ');
@@ -2009,10 +2249,11 @@ export class CraftfieldEngine {
         this.mineTickAccum = 0;
       }
 
-      // Tool speed multiplier when matching preferred tool!
-      const heldDef = BLOCKS[this.hotbar[this.selectedSlot]];
+      // Tool speed multiplier when matching preferred tool AND owned in Survival!
+      const heldId = this.hotbar[this.selectedSlot];
+      const heldDef = BLOCKS[heldId];
       const toolBoost =
-        heldDef?.isTool && heldDef.toolKind && heldDef.toolKind === def.preferredTool
+        this.hasItem(heldId) && heldDef?.isTool && heldDef.toolKind && heldDef.toolKind === def.preferredTool
           ? heldDef.toolSpeed ?? 2.5
           : 1.0;
 
@@ -2078,9 +2319,13 @@ export class CraftfieldEngine {
       }
     }
 
-    const holdingLantern = this.screen === 'playing' && this.hotbar[this.selectedSlot] === BlockId.Lantern;
-    this.handheldLight.visible = holdingLantern;
-    if (holdingLantern) {
+    const heldId = this.hotbar[this.selectedSlot];
+    const holdingLight =
+      this.screen === 'playing' &&
+      this.hasItem(heldId) &&
+      (heldId === BlockId.Lantern || heldId === BlockId.Torch || heldId === BlockId.JackOLantern);
+    this.handheldLight.visible = holdingLight;
+    if (holdingLight) {
       this.handheldLight.position.set(this.pos.x, this.pos.y + 1.4, this.pos.z);
       this.handheldLight.intensity = 4.2 * flicker;
     }
@@ -2137,8 +2382,8 @@ export class CraftfieldEngine {
     }
     this.sunLight.target.position.set(anchorX, 20, anchorZ);
 
-    _hemiSky.setHex(0x2d3f66).lerp(new THREE.Color('#a6d8ff'), dayFactor);
-    _hemiGround.setHex(0x1b2029).lerp(new THREE.Color('#5c634b'), dayFactor);
+    _hemiSky.setHex(0x2d3f66).lerp(_hemiSkyDay, dayFactor);
+    _hemiGround.setHex(0x1b2029).lerp(_hemiGroundDay, dayFactor);
     this.hemiLight.color.copy(_hemiSky);
     this.hemiLight.groundColor.copy(_hemiGround);
     this.hemiLight.intensity = 0.38 + dayFactor * 0.55;
@@ -2167,8 +2412,8 @@ export class CraftfieldEngine {
 
     _cloudTint
       .setHex(0x3a4866)
-      .lerp(new THREE.Color('#ffffff'), dayFactor)
-      .lerp(new THREE.Color('#ffd0a6'), sunsetFactor * 0.6);
+      .lerp(_cloudDay, dayFactor)
+      .lerp(_cloudSunset, sunsetFactor * 0.6);
     this.clouds.update(dt, _cloudTint);
   }
 
@@ -2219,6 +2464,7 @@ export class CraftfieldEngine {
       inventory: { ...this.inventory },
       targetBlockName: this.currentTarget ? BLOCKS[this.currentTarget.block]?.name ?? null : null,
       targetMobName: this.currentMobTarget ? this.currentMobTarget.label : null,
+      targetMobHostile: this.currentMobTarget ? this.currentMobTarget.hostile : false,
       targetMobHp: this.currentMobTarget ? this.currentMobTarget.mob.hp : 0,
       targetMobMaxHp: this.currentMobTarget ? this.currentMobTarget.mob.maxHp : 0,
       targetIsTnt: this.currentTarget?.block === BlockId.TNT,
@@ -2228,6 +2474,7 @@ export class CraftfieldEngine {
       blocksMined: this.blocksMined,
       seed: this.seed,
       toastText: this.toastText,
+      deathCause: this.deathCause,
       webglLost: this.webglLost,
     });
   }
@@ -2276,14 +2523,73 @@ export class CraftfieldEngine {
         const camY = 30 + Math.sin(this.titleAngle * 1.4) * 2.0;
         this.camera.position.set(camX, camY, camZ);
         this.camera.lookAt(3.5, 22.8, 2.5);
-        this.wildlife.update(dt, this.world);
+        this.wildlife.update(dt, this.world, 4, 24, 2, false);
         this.particles.update(dt);
         this.updateAtmosphere(dt * 0.35);
       } else if (this.screen === 'playing') {
         this.updatePlayerPhysics(dt);
         this.updateTargetingAndMining(dt);
         this.updateCropGrowth(dt);
-        this.wildlife.update(dt, this.world);
+        const canHarmPlayer = this.mode === 'survival';
+        this.wildlife.update(dt, this.world, this.pos.x, this.pos.y, this.pos.z, canHarmPlayer, {
+          onPlayerMeleeHit: (damage, knockX, knockZ, mobName, mobKind) => {
+            if (!canHarmPlayer || this.playerHurtCooldown > 0) return;
+            this.playerHurtCooldown = 0.55;
+            this.vel.x += knockX * 6.5;
+            this.vel.z += knockZ * 6.5;
+            this.vel.y = Math.max(this.vel.y, 4.2);
+            this.audio.playMobHit(mobKind);
+            this.applyDamage(damage, `Slain by a ${mobName}`);
+          },
+          onShootArrow: (ox, oy, oz, dx, dy, dz) => {
+            this.projectiles.spawnArrow(ox, oy, oz, dx, dy, dz, 19, false, 3);
+            this.audio.playBowShoot();
+          },
+          onCreeperHiss: () => {
+            this.audio.playCreeperHiss();
+            this.pushToast('Creeper hissing — run!');
+          },
+          onCreeperExplode: (ex, ey, ez) => {
+            this.detonateTnt(ex, ey, ez, 'Blown up by a Creeper', 3.4, 14);
+          },
+        });
+        this.projectiles.update(
+          dt,
+          this.world,
+          this.wildlife,
+          this.pos.x,
+          this.pos.y,
+          this.pos.z,
+          canHarmPlayer,
+          (damage, knockX, knockZ) => {
+            if (!canHarmPlayer || this.playerHurtCooldown > 0) return;
+            this.playerHurtCooldown = 0.45;
+            const kLen = Math.hypot(knockX, knockZ) || 1;
+            this.vel.x += (knockX / kLen) * 5.2;
+            this.vel.z += (knockZ / kLen) * 5.2;
+            this.audio.playArrowHit();
+            this.applyDamage(damage, 'Shot by a Skeleton');
+          },
+          (mob: MobActor, damage, knockX, knockZ, hitX, hitY, hitZ) => {
+            const res = this.wildlife.damageMob(mob, damage, knockX, knockZ);
+            if (!res) return;
+            this.audio.playArrowHit();
+            this.audio.playMobHit(res.kind);
+            this.particles.burst(hitX - 0.5, hitY - 0.5, hitZ - 0.5, '#ef4444', 10, 1.1);
+            if (res.killed) {
+              this.particles.burst(res.x - 0.5, res.y - 0.2, res.z - 0.5, '#f5efe6', 16, 1.3);
+              for (const dropId of res.drops) {
+                this.droppedItems.spawn(dropId, res.x, res.y, res.z, 1);
+              }
+              this.addXp(res.xp || 4);
+              if (this.currentMobTarget?.mob === mob) this.currentMobTarget = null;
+            }
+          },
+          (bx, by, bz) => {
+            this.particles.burst(bx - 0.5, by - 0.5, bz - 0.5, '#cbd5e1', 5, 0.55);
+            this.audio.playArrowHit();
+          },
+        );
         this.droppedItems.update(
           dt,
           this.world,
@@ -2294,14 +2600,15 @@ export class CraftfieldEngine {
         );
         this.particles.update(dt);
         this.tntManager.update(dt, this.world, this.particles, (x, y, z) =>
-          this.detonateTnt(x, y, z),
+          this.detonateTnt(x, y, z, 'Blew up from TNT', 3.5, 11),
         );
         this.updateAtmosphere(dt);
 
         this.respawnCheckTimer += dt;
-        if (this.respawnCheckTimer >= 8.0) {
+        if (this.respawnCheckTimer >= 7.5) {
           this.respawnCheckTimer = 0;
-          this.wildlife.ensurePopulation(this.world, this.pos.x, this.pos.z);
+          const isNight = this.timeOfDay < 0.22 || this.timeOfDay > 0.72;
+          this.wildlife.ensurePopulation(this.world, this.pos.x, this.pos.z, isNight);
         }
 
         this.shakeIntensity *= Math.exp(-14 * dt);
@@ -2401,6 +2708,7 @@ export class CraftfieldEngine {
     this.particles.dispose();
     this.clouds.dispose();
     this.tntManager.dispose();
+    this.projectiles.dispose();
     this.highlightBox.geometry.dispose();
     (this.highlightBox.material as THREE.Material).dispose();
     this.crackMesh.geometry.dispose();

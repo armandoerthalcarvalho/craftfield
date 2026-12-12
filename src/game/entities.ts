@@ -1,15 +1,14 @@
 import * as THREE from 'three';
 import { ATLAS_GRID, BLOCKS, BlockId } from './blocks';
-import { VoxelWorld, WATER_LEVEL } from './world';
+import { MAX_WORLD_X, MAX_WORLD_Z, MIN_WORLD_X, MIN_WORLD_Z, VoxelWorld, WATER_LEVEL } from './world';
 
 /**
  * Composite 3-12 part procedural 3D models & pooled effects:
- * 1) WildlifeManager (shared geometries/materials for Sheep, Pigs, and Chickens + roof-safe grounding)
- * 2) FirstPersonViewmodel (composite Iron Pickaxe, Diamond Pickaxe, Timber Axe, Iron Shovel, + Held Block)
- * 3) BlockParticlePool (InstancedMesh zero-GC break & explosion debris)
- * 4) VoxelClouds (InstancedMesh drifting voxel clouds)
- * 5) AmbientEffects (Chimney smoke puffs + night meadow fireflies)
- * 6) PrimedTntManager (flashing, hopping TNT fuse charges with voxel crater detonation)
+ * 1) WildlifeManager (Passive: Sheep, Pig, Chicken, Cow, Wolf + Lethal Hostile: Zombie, Skeleton, Creeper, Spider)
+ * 2) ProjectileManager (Physical 3D voxel arrows fired by Skeletons & Player Bow)
+ * 3) FirstPersonViewmodel (Composite Tools, Swords, Bow, Item Cards, & 3D Held Blocks)
+ * 4) DroppedItemManager (Spinning collectible 3D drops with wall-safe physics & magnetism)
+ * 5) BlockParticlePool, VoxelClouds, MeadowFireflies, PrimedTntManager
  */
 
 const _dummy = new THREE.Object3D();
@@ -31,16 +30,56 @@ function createContactShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-export type MobKind = 'sheep' | 'pig' | 'chicken';
+export type MobKind =
+  | 'sheep'
+  | 'pig'
+  | 'chicken'
+  | 'cow'
+  | 'wolf'
+  | 'zombie'
+  | 'skeleton'
+  | 'creeper'
+  | 'spider';
+
+export function isHostileKind(kind: MobKind): boolean {
+  return kind === 'zombie' || kind === 'skeleton' || kind === 'creeper' || kind === 'spider';
+}
+
+export function getMobLabel(kind: MobKind): string {
+  switch (kind) {
+    case 'sheep':
+      return 'Sheep';
+    case 'pig':
+      return 'Pig';
+    case 'chicken':
+      return 'Chicken';
+    case 'cow':
+      return 'Cow';
+    case 'wolf':
+      return 'Wolf';
+    case 'zombie':
+      return 'Zombie';
+    case 'skeleton':
+      return 'Skeleton';
+    case 'creeper':
+      return 'Creeper';
+    case 'spider':
+      return 'Spider';
+  }
+}
 
 export interface MobActor {
   id: number;
   kind: MobKind;
+  hostile: boolean;
+  angry: boolean;
   group: THREE.Group;
   bodyMeshes: THREE.Mesh[];
   originalMats: THREE.Material[];
   legs: THREE.Mesh[];
+  arms?: THREE.Mesh[];
   wings?: THREE.Mesh[];
+  eyeMeshes?: THREE.Mesh[];
   head: THREE.Group;
   x: number;
   y: number;
@@ -57,23 +96,51 @@ export interface MobActor {
   voiceCooldown: number;
   hp: number;
   maxHp: number;
+  radius: number;
+  height: number;
   hitFlashTimer: number;
   panicTimer: number;
+  attackCooldown: number;
+  fuseTimer: number;
+  hissPlayed: boolean;
 }
 
 export interface MobHitInfo {
   mob: MobActor;
   distance: number;
   label: string;
+  hostile: boolean;
 }
 
 export interface MobDamageResult {
   killed: boolean;
   kind: MobKind;
+  hostile: boolean;
   x: number;
   y: number;
   z: number;
   drops: BlockId[];
+  xp: number;
+}
+
+export interface MobUpdateCallbacks {
+  onPlayerMeleeHit: (
+    damage: number,
+    knockX: number,
+    knockZ: number,
+    mobLabel: string,
+    kind: MobKind,
+  ) => void;
+  onShootArrow: (
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+  ) => void;
+  onCreeperHiss: (x: number, y: number, z: number) => void;
+  onCreeperExplode: (x: number, y: number, z: number) => void;
 }
 
 export class WildlifeManager {
@@ -84,7 +151,7 @@ export class WildlifeManager {
   private materials: THREE.Material[] = [];
   private shadowTex: THREE.CanvasTexture;
 
-  // Shared materials across all mobs (fixes redundant GPU material allocation)
+  // Shared passive materials
   private matWool: THREE.MeshStandardMaterial;
   private matSkin: THREE.MeshStandardMaterial;
   private matHoof: THREE.MeshStandardMaterial;
@@ -95,18 +162,39 @@ export class WildlifeManager {
   private matFeather: THREE.MeshStandardMaterial;
   private matBeak: THREE.MeshStandardMaterial;
   private matComb: THREE.MeshStandardMaterial;
+  private matCowHide: THREE.MeshStandardMaterial;
+  private matCowSpot: THREE.MeshStandardMaterial;
+  private matHorn: THREE.MeshStandardMaterial;
+  private matWolfFur: THREE.MeshStandardMaterial;
+  private matWolfBelly: THREE.MeshStandardMaterial;
+  private matWolfNose: THREE.MeshStandardMaterial;
+  private matRedEye: THREE.MeshStandardMaterial;
+
+  // Shared hostile materials
+  private matZombieSkin: THREE.MeshStandardMaterial;
+  private matZombieShirt: THREE.MeshStandardMaterial;
+  private matZombiePants: THREE.MeshStandardMaterial;
+  private matBone: THREE.MeshStandardMaterial;
+  private matBoneDark: THREE.MeshStandardMaterial;
+  private matBowWood: THREE.MeshStandardMaterial;
+  private matCreeperMain: THREE.MeshStandardMaterial;
+  private matCreeperSpot: THREE.MeshStandardMaterial;
+  private matSpiderBody: THREE.MeshStandardMaterial;
+  private matSpiderLeg: THREE.MeshStandardMaterial;
   private matShadow: THREE.MeshBasicMaterial;
   private matHurt: THREE.MeshStandardMaterial;
+  private matFlashWhite: THREE.MeshBasicMaterial;
 
   // Shared geometries
   private geoShadow: THREE.PlaneGeometry;
+  private geoEye: THREE.BoxGeometry;
+
   private geoSheepBody: THREE.BoxGeometry;
   private geoSheepFleece: THREE.BoxGeometry;
   private geoSheepTail: THREE.BoxGeometry;
   private geoSheepSkull: THREE.BoxGeometry;
   private geoSheepCrown: THREE.BoxGeometry;
   private geoSheepEar: THREE.BoxGeometry;
-  private geoEye: THREE.BoxGeometry;
   private geoSheepLeg: THREE.BoxGeometry;
   private geoSheepHoof: THREE.BoxGeometry;
 
@@ -125,6 +213,42 @@ export class WildlifeManager {
   private geoChickWing: THREE.BoxGeometry;
   private geoChickLeg: THREE.BoxGeometry;
 
+  private geoCowBody: THREE.BoxGeometry;
+  private geoCowSpot: THREE.BoxGeometry;
+  private geoCowUdder: THREE.BoxGeometry;
+  private geoCowSkull: THREE.BoxGeometry;
+  private geoCowHorn: THREE.BoxGeometry;
+  private geoCowLeg: THREE.BoxGeometry;
+
+  private geoWolfBody: THREE.BoxGeometry;
+  private geoWolfCollar: THREE.BoxGeometry;
+  private geoWolfTail: THREE.BoxGeometry;
+  private geoWolfHead: THREE.BoxGeometry;
+  private geoWolfSnout: THREE.BoxGeometry;
+  private geoWolfEar: THREE.BoxGeometry;
+  private geoWolfLeg: THREE.BoxGeometry;
+
+  private geoHumanHead: THREE.BoxGeometry;
+  private geoHumanTorso: THREE.BoxGeometry;
+  private geoHumanArm: THREE.BoxGeometry;
+  private geoHumanLeg: THREE.BoxGeometry;
+
+  private geoSkelRib: THREE.BoxGeometry;
+  private geoSkelSpine: THREE.BoxGeometry;
+  private geoSkelLimb: THREE.BoxGeometry;
+  private geoSkelBow: THREE.BoxGeometry;
+
+  private geoCreeperBody: THREE.BoxGeometry;
+  private geoCreeperHead: THREE.BoxGeometry;
+  private geoCreeperFoot: THREE.BoxGeometry;
+  private geoCreeperMouth: THREE.BoxGeometry;
+  private geoCreeperPatch: THREE.BoxGeometry;
+
+  private geoSpiderHead: THREE.BoxGeometry;
+  private geoSpiderThorax: THREE.BoxGeometry;
+  private geoSpiderAbdomen: THREE.BoxGeometry;
+  private geoSpiderLeg: THREE.BoxGeometry;
+
   constructor(world: VoxelWorld) {
     this.shadowTex = createContactShadowTexture();
     this.matShadow = new THREE.MeshBasicMaterial({
@@ -142,13 +266,38 @@ export class WildlifeManager {
     this.matFeather = new THREE.MeshStandardMaterial({ color: 0xf7f5f0, roughness: 0.88, metalness: 0.0 });
     this.matBeak = new THREE.MeshStandardMaterial({ color: 0xe8a838, roughness: 0.48, metalness: 0.05 });
     this.matComb = new THREE.MeshStandardMaterial({ color: 0xd63c34, roughness: 0.65, metalness: 0.0 });
+    this.matCowHide = new THREE.MeshStandardMaterial({ color: 0x4f3524, roughness: 0.86, metalness: 0.0 });
+    this.matCowSpot = new THREE.MeshStandardMaterial({ color: 0xe8e2d8, roughness: 0.9, metalness: 0.0 });
+    this.matHorn = new THREE.MeshStandardMaterial({ color: 0xd9d2c2, roughness: 0.45, metalness: 0.08 });
+    this.matWolfFur = new THREE.MeshStandardMaterial({ color: 0xa8a6a1, roughness: 0.9, metalness: 0.0 });
+    this.matWolfBelly = new THREE.MeshStandardMaterial({ color: 0xd8d5cc, roughness: 0.92, metalness: 0.0 });
+    this.matWolfNose = new THREE.MeshStandardMaterial({ color: 0x262422, roughness: 0.4, metalness: 0.05 });
+    this.matRedEye = new THREE.MeshStandardMaterial({
+      color: 0xff2b2b,
+      emissive: new THREE.Color(0xd91818),
+      emissiveIntensity: 1.4,
+      roughness: 0.2,
+    });
+
+    this.matZombieSkin = new THREE.MeshStandardMaterial({ color: 0x5c8c49, roughness: 0.82, metalness: 0.0 });
+    this.matZombieShirt = new THREE.MeshStandardMaterial({ color: 0x257882, roughness: 0.88, metalness: 0.0 });
+    this.matZombiePants = new THREE.MeshStandardMaterial({ color: 0x3b3578, roughness: 0.9, metalness: 0.0 });
+    this.matBone = new THREE.MeshStandardMaterial({ color: 0xe3dfd2, roughness: 0.68, metalness: 0.05 });
+    this.matBoneDark = new THREE.MeshStandardMaterial({ color: 0x2a2c30, roughness: 0.75, metalness: 0.0 });
+    this.matBowWood = new THREE.MeshStandardMaterial({ color: 0x7c5329, roughness: 0.82, metalness: 0.0 });
+    this.matCreeperMain = new THREE.MeshStandardMaterial({ color: 0x43a834, roughness: 0.88, metalness: 0.0 });
+    this.matCreeperSpot = new THREE.MeshStandardMaterial({ color: 0x2e7a24, roughness: 0.92, metalness: 0.0 });
+    this.matSpiderBody = new THREE.MeshStandardMaterial({ color: 0x29252b, roughness: 0.76, metalness: 0.08 });
+    this.matSpiderLeg = new THREE.MeshStandardMaterial({ color: 0x1c181e, roughness: 0.62, metalness: 0.12 });
+
     this.matHurt = new THREE.MeshStandardMaterial({
       color: 0xf05252,
       emissive: new THREE.Color(0x991b1b),
-      emissiveIntensity: 0.85,
+      emissiveIntensity: 0.9,
       roughness: 0.6,
       metalness: 0.0,
     });
+    this.matFlashWhite = new THREE.MeshBasicMaterial({ color: 0xf8fff4 });
 
     this.materials.push(
       this.matShadow,
@@ -162,11 +311,30 @@ export class WildlifeManager {
       this.matFeather,
       this.matBeak,
       this.matComb,
+      this.matCowHide,
+      this.matCowSpot,
+      this.matHorn,
+      this.matWolfFur,
+      this.matWolfBelly,
+      this.matWolfNose,
+      this.matRedEye,
+      this.matZombieSkin,
+      this.matZombieShirt,
+      this.matZombiePants,
+      this.matBone,
+      this.matBoneDark,
+      this.matBowWood,
+      this.matCreeperMain,
+      this.matCreeperSpot,
+      this.matSpiderBody,
+      this.matSpiderLeg,
       this.matHurt,
+      this.matFlashWhite,
     );
 
     this.geoShadow = new THREE.PlaneGeometry(1.15, 1.45);
     this.geoShadow.rotateX(-Math.PI / 2);
+    this.geoEye = new THREE.BoxGeometry(0.08, 0.08, 0.05);
 
     this.geoSheepBody = new THREE.BoxGeometry(0.76, 0.56, 1.02);
     this.geoSheepFleece = new THREE.BoxGeometry(0.82, 0.44, 0.78);
@@ -174,7 +342,6 @@ export class WildlifeManager {
     this.geoSheepSkull = new THREE.BoxGeometry(0.42, 0.4, 0.44);
     this.geoSheepCrown = new THREE.BoxGeometry(0.46, 0.18, 0.34);
     this.geoSheepEar = new THREE.BoxGeometry(0.14, 0.1, 0.16);
-    this.geoEye = new THREE.BoxGeometry(0.08, 0.08, 0.05);
     this.geoSheepLeg = new THREE.BoxGeometry(0.18, 0.44, 0.18);
     this.geoSheepLeg.translate(0, -0.22, 0);
     this.geoSheepHoof = new THREE.BoxGeometry(0.19, 0.1, 0.19);
@@ -198,15 +365,58 @@ export class WildlifeManager {
     this.geoChickLeg = new THREE.BoxGeometry(0.07, 0.24, 0.07);
     this.geoChickLeg.translate(0, -0.12, 0);
 
+    this.geoCowBody = new THREE.BoxGeometry(0.84, 0.66, 1.24);
+    this.geoCowSpot = new THREE.BoxGeometry(0.86, 0.3, 0.44);
+    this.geoCowUdder = new THREE.BoxGeometry(0.32, 0.14, 0.34);
+    this.geoCowSkull = new THREE.BoxGeometry(0.48, 0.48, 0.44);
+    this.geoCowHorn = new THREE.BoxGeometry(0.09, 0.2, 0.09);
+    this.geoCowLeg = new THREE.BoxGeometry(0.2, 0.56, 0.2);
+    this.geoCowLeg.translate(0, -0.28, 0);
+
+    this.geoWolfBody = new THREE.BoxGeometry(0.46, 0.42, 0.84);
+    this.geoWolfCollar = new THREE.BoxGeometry(0.52, 0.46, 0.32);
+    this.geoWolfTail = new THREE.BoxGeometry(0.14, 0.14, 0.46);
+    this.geoWolfHead = new THREE.BoxGeometry(0.38, 0.36, 0.36);
+    this.geoWolfSnout = new THREE.BoxGeometry(0.2, 0.16, 0.22);
+    this.geoWolfEar = new THREE.BoxGeometry(0.1, 0.14, 0.08);
+    this.geoWolfLeg = new THREE.BoxGeometry(0.14, 0.38, 0.14);
+    this.geoWolfLeg.translate(0, -0.19, 0);
+
+    this.geoHumanHead = new THREE.BoxGeometry(0.48, 0.48, 0.48);
+    this.geoHumanTorso = new THREE.BoxGeometry(0.5, 0.68, 0.28);
+    this.geoHumanArm = new THREE.BoxGeometry(0.2, 0.64, 0.2);
+    this.geoHumanArm.translate(0, -0.26, 0);
+    this.geoHumanLeg = new THREE.BoxGeometry(0.22, 0.68, 0.22);
+    this.geoHumanLeg.translate(0, -0.34, 0);
+
+    this.geoSkelRib = new THREE.BoxGeometry(0.42, 0.1, 0.2);
+    this.geoSkelSpine = new THREE.BoxGeometry(0.12, 0.66, 0.12);
+    this.geoSkelLimb = new THREE.BoxGeometry(0.12, 0.66, 0.12);
+    this.geoSkelLimb.translate(0, -0.3, 0);
+    this.geoSkelBow = new THREE.BoxGeometry(0.08, 0.56, 0.14);
+
+    this.geoCreeperBody = new THREE.BoxGeometry(0.48, 0.78, 0.32);
+    this.geoCreeperHead = new THREE.BoxGeometry(0.52, 0.52, 0.52);
+    this.geoCreeperFoot = new THREE.BoxGeometry(0.22, 0.38, 0.24);
+    this.geoCreeperFoot.translate(0, -0.19, 0);
+    this.geoCreeperMouth = new THREE.BoxGeometry(0.22, 0.18, 0.04);
+    this.geoCreeperPatch = new THREE.BoxGeometry(0.5, 0.22, 0.34);
+
+    this.geoSpiderHead = new THREE.BoxGeometry(0.46, 0.38, 0.46);
+    this.geoSpiderThorax = new THREE.BoxGeometry(0.38, 0.32, 0.34);
+    this.geoSpiderAbdomen = new THREE.BoxGeometry(0.68, 0.48, 0.78);
+    this.geoSpiderLeg = new THREE.BoxGeometry(0.68, 0.1, 0.1);
+    this.geoSpiderLeg.translate(0.32, 0, 0);
+
     this.geometries.push(
       this.geoShadow,
+      this.geoEye,
       this.geoSheepBody,
       this.geoSheepFleece,
       this.geoSheepTail,
       this.geoSheepSkull,
       this.geoSheepCrown,
       this.geoSheepEar,
-      this.geoEye,
       this.geoSheepLeg,
       this.geoSheepHoof,
       this.geoPigBody,
@@ -222,41 +432,117 @@ export class WildlifeManager {
       this.geoChickComb,
       this.geoChickWing,
       this.geoChickLeg,
+      this.geoCowBody,
+      this.geoCowSpot,
+      this.geoCowUdder,
+      this.geoCowSkull,
+      this.geoCowHorn,
+      this.geoCowLeg,
+      this.geoWolfBody,
+      this.geoWolfCollar,
+      this.geoWolfTail,
+      this.geoWolfHead,
+      this.geoWolfSnout,
+      this.geoWolfEar,
+      this.geoWolfLeg,
+      this.geoHumanHead,
+      this.geoHumanTorso,
+      this.geoHumanArm,
+      this.geoHumanLeg,
+      this.geoSkelRib,
+      this.geoSkelSpine,
+      this.geoSkelLimb,
+      this.geoSkelBow,
+      this.geoCreeperBody,
+      this.geoCreeperHead,
+      this.geoCreeperFoot,
+      this.geoCreeperMouth,
+      this.geoCreeperPatch,
+      this.geoSpiderHead,
+      this.geoSpiderThorax,
+      this.geoSpiderAbdomen,
+      this.geoSpiderLeg,
     );
 
     const spawnSpots: [number, number, MobKind][] = [
+      // Passive meadow fauna near homestead
       [11, 8, 'sheep'],
-      [15, 3, 'sheep'],
+      [16, 3, 'cow'],
       [-3, -9, 'sheep'],
       [14, -7, 'pig'],
       [-8, -4, 'pig'],
-      [8, 16, 'chicken'],
-      [12, 13, 'chicken'],
-      [20, 14, 'sheep'],
-      [8, 22, 'chicken'],
-      [-14, -12, 'pig'],
+      [8, 17, 'chicken'],
+      [13, 14, 'chicken'],
+      [21, 12, 'cow'],
+      [-14, -12, 'wolf'],
       [24, -14, 'sheep'],
-      [-16, 18, 'sheep'],
+      [-16, 18, 'cow'],
+      [19, -18, 'wolf'],
+      // Hostile lethal monsters lurking in the outer wilds (22-36 blocks away from porch)
+      [-22, -18, 'zombie'],
+      [28, 22, 'creeper'],
+      [-26, 20, 'skeleton'],
+      [26, -24, 'spider'],
     ];
 
     for (const [sx, sz, kind] of spawnSpots) {
-      const sy = world.getSurfaceHeight(sx, sz);
-      if (sy <= WATER_LEVEL && world.preset !== 'flat') continue;
-      const actor =
-        kind === 'sheep'
-          ? this.createSheep(sx + 0.5, sy + 1, sz + 0.5)
-          : kind === 'pig'
-            ? this.createPig(sx + 0.5, sy + 1, sz + 0.5)
-            : this.createChicken(sx + 0.5, sy + 1, sz + 0.5);
-      this.mobs.push(actor);
-      this.group.add(actor.group);
+      this.spawnMobAt(world, sx, sz, kind);
     }
+  }
+
+  private spawnMobAt(world: VoxelWorld, sx: number, sz: number, kind: MobKind): boolean {
+    if (Math.abs(sx) > 50 || Math.abs(sz) > 50) return false;
+    const sy = world.getSurfaceHeight(sx, sz);
+    if (sy <= WATER_LEVEL && world.preset !== 'flat') return false;
+    // Ensure head clearance for 2-block-tall mobs
+    if (
+      BLOCKS[world.getBlock(sx, sy + 1, sz)]?.solid ||
+      BLOCKS[world.getBlock(sx, sy + 2, sz)]?.solid
+    ) {
+      return false;
+    }
+
+    const x = sx + 0.5;
+    const y = sy + 1;
+    const z = sz + 0.5;
+    let actor: MobActor;
+    switch (kind) {
+      case 'sheep':
+        actor = this.createSheep(x, y, z);
+        break;
+      case 'pig':
+        actor = this.createPig(x, y, z);
+        break;
+      case 'chicken':
+        actor = this.createChicken(x, y, z);
+        break;
+      case 'cow':
+        actor = this.createCow(x, y, z);
+        break;
+      case 'wolf':
+        actor = this.createWolf(x, y, z);
+        break;
+      case 'zombie':
+        actor = this.createZombie(x, y, z);
+        break;
+      case 'skeleton':
+        actor = this.createSkeleton(x, y, z);
+        break;
+      case 'creeper':
+        actor = this.createCreeper(x, y, z);
+        break;
+      case 'spider':
+        actor = this.createSpider(x, y, z);
+        break;
+    }
+    this.mobs.push(actor);
+    this.group.add(actor.group);
+    return true;
   }
 
   private createSheep(x: number, y: number, z: number): MobActor {
     const root = new THREE.Group();
     root.position.set(x, y, z);
-
     const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
     shadow.position.y = 0.025;
     root.add(shadow);
@@ -278,37 +564,29 @@ export class WildlifeManager {
 
     const head = new THREE.Group();
     head.position.set(0, 0.88, 0.52);
-
     const skull = new THREE.Mesh(this.geoSheepSkull, this.matSkin);
     skull.position.set(0, 0, 0.14);
     skull.castShadow = true;
-    head.add(skull);
-
     const crown = new THREE.Mesh(this.geoSheepCrown, this.matWool);
     crown.position.set(0, 0.2, 0.08);
-    head.add(crown);
-
     const earL = new THREE.Mesh(this.geoSheepEar, this.matSkin);
     earL.position.set(-0.24, 0.06, 0.06);
     const earR = new THREE.Mesh(this.geoSheepEar, this.matSkin);
     earR.position.set(0.24, 0.06, 0.06);
-    head.add(earL, earR);
-
     const eyeL = new THREE.Mesh(this.geoEye, this.matEye);
     eyeL.position.set(-0.12, 0.04, 0.35);
     const eyeR = new THREE.Mesh(this.geoEye, this.matEye);
     eyeR.position.set(0.12, 0.04, 0.35);
-    head.add(eyeL, eyeR);
+    head.add(skull, crown, earL, earR, eyeL, eyeR);
     root.add(head);
 
     const legs: THREE.Mesh[] = [];
-    const legPos: [number, number, number][] = [
+    for (const [lx, ly, lz] of [
       [-0.22, 0.44, 0.32],
       [0.22, 0.44, 0.32],
       [-0.22, 0.44, -0.32],
       [0.22, 0.44, -0.32],
-    ];
-    for (const [lx, ly, lz] of legPos) {
+    ]) {
       const leg = new THREE.Mesh(this.geoSheepLeg, this.matSkin);
       leg.position.set(lx, ly, lz);
       leg.castShadow = true;
@@ -318,40 +596,12 @@ export class WildlifeManager {
     }
 
     const bodyMeshes: THREE.Mesh[] = [body, fleece, tail, skull, crown, ...legs];
-    const originalMats = bodyMeshes.map((m) => m.material as THREE.Material);
-
-    return {
-      id: this.nextMobId++,
-      kind: 'sheep',
-      group: root,
-      bodyMeshes,
-      originalMats,
-      legs,
-      head,
-      x,
-      y,
-      z,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      yaw: Math.random() * Math.PI * 2,
-      targetYaw: Math.random() * Math.PI * 2,
-      moveTimer: 1 + Math.random() * 3,
-      moving: true,
-      walkPhase: Math.random() * 6,
-      speed: 1.15,
-      voiceCooldown: 0,
-      hp: 4,
-      maxHp: 4,
-      hitFlashTimer: 0,
-      panicTimer: 0,
-    };
+    return this.buildBaseActor('sheep', root, bodyMeshes, legs, head, x, y, z, 4, 1.15, 0.68, 1.25);
   }
 
   private createPig(x: number, y: number, z: number): MobActor {
     const root = new THREE.Group();
     root.position.set(x, y, z);
-
     const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
     shadow.position.y = 0.025;
     shadow.scale.set(0.9, 1, 0.9);
@@ -360,46 +610,36 @@ export class WildlifeManager {
     const body = new THREE.Mesh(this.geoPigBody, this.matPig);
     body.position.set(0, 0.56, 0);
     body.castShadow = true;
-    body.receiveShadow = true;
     root.add(body);
-
     const tail = new THREE.Mesh(this.geoPigTail, this.matSnout);
     tail.position.set(0, 0.62, -0.5);
     root.add(tail);
 
     const head = new THREE.Group();
     head.position.set(0, 0.68, 0.46);
-
     const skull = new THREE.Mesh(this.geoPigSkull, this.matPig);
     skull.position.set(0, 0, 0.12);
     skull.castShadow = true;
-    head.add(skull);
-
     const snout = new THREE.Mesh(this.geoPigSnout, this.matSnout);
     snout.position.set(0, -0.06, 0.36);
-    head.add(snout);
-
     const earL = new THREE.Mesh(this.geoPigEar, this.matSnout);
     earL.position.set(-0.2, 0.18, 0.12);
     const earR = new THREE.Mesh(this.geoPigEar, this.matSnout);
     earR.position.set(0.2, 0.18, 0.12);
-    head.add(earL, earR);
-
     const eyeL = new THREE.Mesh(this.geoEye, this.matEye);
     eyeL.position.set(-0.14, 0.05, 0.33);
     const eyeR = new THREE.Mesh(this.geoEye, this.matEye);
     eyeR.position.set(0.14, 0.05, 0.33);
-    head.add(eyeL, eyeR);
+    head.add(skull, snout, earL, earR, eyeL, eyeR);
     root.add(head);
 
     const legs: THREE.Mesh[] = [];
-    const legPos: [number, number, number][] = [
+    for (const [lx, ly, lz] of [
       [-0.2, 0.34, 0.3],
       [0.2, 0.34, 0.3],
       [-0.2, 0.34, -0.3],
       [0.2, 0.34, -0.3],
-    ];
-    for (const [lx, ly, lz] of legPos) {
+    ]) {
       const leg = new THREE.Mesh(this.geoPigLeg, this.matPig);
       leg.position.set(lx, ly, lz);
       leg.castShadow = true;
@@ -409,11 +649,397 @@ export class WildlifeManager {
     }
 
     const bodyMeshes: THREE.Mesh[] = [body, tail, skull, snout, ...legs];
-    const originalMats = bodyMeshes.map((m) => m.material as THREE.Material);
+    return this.buildBaseActor('pig', root, bodyMeshes, legs, head, x, y, z, 4, 1.3, 0.62, 1.05);
+  }
 
+  private createChicken(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(0.45, 1, 0.45);
+    root.add(shadow);
+
+    const body = new THREE.Mesh(this.geoChickBody, this.matFeather);
+    body.position.set(0, 0.4, 0);
+    body.castShadow = true;
+    const wingL = new THREE.Mesh(this.geoChickWing, this.matFeather);
+    wingL.position.set(-0.22, 0.42, 0);
+    const wingR = new THREE.Mesh(this.geoChickWing, this.matFeather);
+    wingR.position.set(0.22, 0.42, 0);
+    root.add(body, wingL, wingR);
+
+    const head = new THREE.Group();
+    head.position.set(0, 0.56, 0.22);
+    const skull = new THREE.Mesh(this.geoChickHead, this.matFeather);
+    skull.position.set(0, 0.08, 0.04);
+    const beak = new THREE.Mesh(this.geoChickBeak, this.matBeak);
+    beak.position.set(0, 0.04, 0.19);
+    const comb = new THREE.Mesh(this.geoChickComb, this.matComb);
+    comb.position.set(0, 0.23, 0.05);
+    const eyeL = new THREE.Mesh(this.geoEye, this.matEye);
+    eyeL.scale.setScalar(0.65);
+    eyeL.position.set(-0.11, 0.11, 0.12);
+    const eyeR = new THREE.Mesh(this.geoEye, this.matEye);
+    eyeR.scale.setScalar(0.65);
+    eyeR.position.set(0.11, 0.11, 0.12);
+    head.add(skull, beak, comb, eyeL, eyeR);
+    root.add(head);
+
+    const legL = new THREE.Mesh(this.geoChickLeg, this.matBeak);
+    legL.position.set(-0.1, 0.24, 0);
+    const legR = new THREE.Mesh(this.geoChickLeg, this.matBeak);
+    legR.position.set(0.1, 0.24, 0);
+    root.add(legL, legR);
+
+    const bodyMeshes: THREE.Mesh[] = [body, wingL, wingR, skull, legL, legR];
+    const actor = this.buildBaseActor('chicken', root, bodyMeshes, [legL, legR], head, x, y, z, 2, 1.55, 0.44, 0.9);
+    actor.wings = [wingL, wingR];
+    return actor;
+  }
+
+  private createCow(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(1.15, 1, 1.2);
+    root.add(shadow);
+
+    const body = new THREE.Mesh(this.geoCowBody, this.matCowHide);
+    body.position.set(0, 0.86, 0);
+    body.castShadow = true;
+    const spot = new THREE.Mesh(this.geoCowSpot, this.matCowSpot);
+    spot.position.set(0, 0.96, 0.14);
+    const udder = new THREE.Mesh(this.geoCowUdder, this.matPig);
+    udder.position.set(0, 0.5, -0.26);
+    root.add(body, spot, udder);
+
+    const head = new THREE.Group();
+    head.position.set(0, 1.05, 0.64);
+    const skull = new THREE.Mesh(this.geoCowSkull, this.matCowHide);
+    skull.position.set(0, 0, 0.14);
+    skull.castShadow = true;
+    const muzzle = new THREE.Mesh(this.geoPigSnout, this.matCowSpot);
+    muzzle.position.set(0, -0.1, 0.37);
+    const hornL = new THREE.Mesh(this.geoCowHorn, this.matHorn);
+    hornL.position.set(-0.24, 0.26, 0.1);
+    const hornR = new THREE.Mesh(this.geoCowHorn, this.matHorn);
+    hornR.position.set(0.24, 0.26, 0.1);
+    const eyeL = new THREE.Mesh(this.geoEye, this.matEye);
+    eyeL.position.set(-0.15, 0.06, 0.36);
+    const eyeR = new THREE.Mesh(this.geoEye, this.matEye);
+    eyeR.position.set(0.15, 0.06, 0.36);
+    head.add(skull, muzzle, hornL, hornR, eyeL, eyeR);
+    root.add(head);
+
+    const legs: THREE.Mesh[] = [];
+    for (const [lx, ly, lz] of [
+      [-0.26, 0.56, 0.4],
+      [0.26, 0.56, 0.4],
+      [-0.26, 0.56, -0.4],
+      [0.26, 0.56, -0.4],
+    ]) {
+      const leg = new THREE.Mesh(this.geoCowLeg, this.matCowHide);
+      leg.position.set(lx, ly, lz);
+      leg.castShadow = true;
+      root.add(leg);
+      legs.push(leg);
+    }
+
+    const bodyMeshes: THREE.Mesh[] = [body, spot, skull, muzzle, ...legs];
+    return this.buildBaseActor('cow', root, bodyMeshes, legs, head, x, y, z, 6, 1.08, 0.78, 1.42);
+  }
+
+  private createWolf(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(0.75, 1, 0.85);
+    root.add(shadow);
+
+    const body = new THREE.Mesh(this.geoWolfBody, this.matWolfFur);
+    body.position.set(0, 0.56, -0.05);
+    body.castShadow = true;
+    const collar = new THREE.Mesh(this.geoWolfCollar, this.matWolfBelly);
+    collar.position.set(0, 0.58, 0.26);
+    const tail = new THREE.Mesh(this.geoWolfTail, this.matWolfFur);
+    tail.position.set(0, 0.62, -0.58);
+    tail.rotation.x = 0.35;
+    root.add(body, collar, tail);
+
+    const head = new THREE.Group();
+    head.position.set(0, 0.68, 0.48);
+    const skull = new THREE.Mesh(this.geoWolfHead, this.matWolfFur);
+    skull.position.set(0, 0, 0.08);
+    skull.castShadow = true;
+    const snout = new THREE.Mesh(this.geoWolfSnout, this.matWolfBelly);
+    snout.position.set(0, -0.06, 0.32);
+    const nose = new THREE.Mesh(this.geoEye, this.matWolfNose);
+    nose.position.set(0, -0.02, 0.43);
+    const earL = new THREE.Mesh(this.geoWolfEar, this.matWolfFur);
+    earL.position.set(-0.13, 0.23, 0.06);
+    const earR = new THREE.Mesh(this.geoWolfEar, this.matWolfFur);
+    earR.position.set(0.13, 0.23, 0.06);
+    const eyeL = new THREE.Mesh(this.geoEye, this.matEye);
+    eyeL.position.set(-0.11, 0.05, 0.26);
+    const eyeR = new THREE.Mesh(this.geoEye, this.matEye);
+    eyeR.position.set(0.11, 0.05, 0.26);
+    head.add(skull, snout, nose, earL, earR, eyeL, eyeR);
+    root.add(head);
+
+    const legs: THREE.Mesh[] = [];
+    for (const [lx, ly, lz] of [
+      [-0.15, 0.38, 0.28],
+      [0.15, 0.38, 0.28],
+      [-0.15, 0.38, -0.32],
+      [0.15, 0.38, -0.32],
+    ]) {
+      const leg = new THREE.Mesh(this.geoWolfLeg, this.matWolfFur);
+      leg.position.set(lx, ly, lz);
+      leg.castShadow = true;
+      root.add(leg);
+      legs.push(leg);
+    }
+
+    const bodyMeshes: THREE.Mesh[] = [body, collar, tail, skull, snout, ...legs];
+    const actor = this.buildBaseActor('wolf', root, bodyMeshes, legs, head, x, y, z, 6, 1.75, 0.56, 0.98);
+    actor.eyeMeshes = [eyeL, eyeR];
+    return actor;
+  }
+
+  private createZombie(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(0.75, 1, 0.65);
+    root.add(shadow);
+
+    const torso = new THREE.Mesh(this.geoHumanTorso, this.matZombieShirt);
+    torso.position.set(0, 1.02, 0);
+    torso.castShadow = true;
+    root.add(torso);
+
+    const head = new THREE.Group();
+    head.position.set(0, 1.56, 0);
+    const skull = new THREE.Mesh(this.geoHumanHead, this.matZombieSkin);
+    skull.castShadow = true;
+    const eyeL = new THREE.Mesh(this.geoEye, this.matBoneDark);
+    eyeL.position.set(-0.11, 0.04, 0.24);
+    const eyeR = new THREE.Mesh(this.geoEye, this.matBoneDark);
+    eyeR.position.set(0.11, 0.04, 0.24);
+    head.add(skull, eyeL, eyeR);
+    root.add(head);
+
+    // Classic outstretched Zombie arms
+    const armL = new THREE.Mesh(this.geoHumanArm, this.matZombieSkin);
+    armL.position.set(-0.35, 1.28, 0.02);
+    armL.rotation.x = -Math.PI * 0.46;
+    armL.castShadow = true;
+    const armR = new THREE.Mesh(this.geoHumanArm, this.matZombieSkin);
+    armR.position.set(0.35, 1.28, 0.02);
+    armR.rotation.x = -Math.PI * 0.46;
+    armR.castShadow = true;
+    root.add(armL, armR);
+
+    const legL = new THREE.Mesh(this.geoHumanLeg, this.matZombiePants);
+    legL.position.set(-0.13, 0.68, 0);
+    legL.castShadow = true;
+    const legR = new THREE.Mesh(this.geoHumanLeg, this.matZombiePants);
+    legR.position.set(0.13, 0.68, 0);
+    legR.castShadow = true;
+    root.add(legL, legR);
+
+    const bodyMeshes: THREE.Mesh[] = [torso, skull, armL, armR, legL, legR];
+    const actor = this.buildBaseActor('zombie', root, bodyMeshes, [legL, legR], head, x, y, z, 10, 2.35, 0.54, 1.85);
+    actor.arms = [armL, armR];
+    return actor;
+  }
+
+  private createSkeleton(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(0.7, 1, 0.6);
+    root.add(shadow);
+
+    const spine = new THREE.Mesh(this.geoSkelSpine, this.matBone);
+    spine.position.set(0, 1.02, 0);
+    spine.castShadow = true;
+    const rib1 = new THREE.Mesh(this.geoSkelRib, this.matBone);
+    rib1.position.set(0, 1.2, 0);
+    const rib2 = new THREE.Mesh(this.geoSkelRib, this.matBone);
+    rib2.position.set(0, 1.04, 0);
+    const pelvis = new THREE.Mesh(this.geoSkelRib, this.matBone);
+    pelvis.position.set(0, 0.74, 0);
+    root.add(spine, rib1, rib2, pelvis);
+
+    const head = new THREE.Group();
+    head.position.set(0, 1.56, 0);
+    const skull = new THREE.Mesh(this.geoHumanHead, this.matBone);
+    skull.castShadow = true;
+    const eyeL = new THREE.Mesh(this.geoEye, this.matBoneDark);
+    eyeL.scale.set(1.25, 1.1, 1);
+    eyeL.position.set(-0.12, 0.03, 0.24);
+    const eyeR = new THREE.Mesh(this.geoEye, this.matBoneDark);
+    eyeR.scale.set(1.25, 1.1, 1);
+    eyeR.position.set(0.12, 0.03, 0.24);
+    const mouth = new THREE.Mesh(this.geoCreeperMouth, this.matBoneDark);
+    mouth.scale.set(1.0, 0.45, 1);
+    mouth.position.set(0, -0.14, 0.24);
+    head.add(skull, eyeL, eyeR, mouth);
+    root.add(head);
+
+    const armL = new THREE.Mesh(this.geoSkelLimb, this.matBone);
+    armL.position.set(-0.3, 1.28, 0.04);
+    armL.rotation.x = -Math.PI * 0.42;
+    const armR = new THREE.Mesh(this.geoSkelLimb, this.matBone);
+    armR.position.set(0.3, 1.28, 0.04);
+    armR.rotation.x = -Math.PI * 0.42;
+    // Wooden bow held in right hand
+    const bow = new THREE.Mesh(this.geoSkelBow, this.matBowWood);
+    bow.position.set(0, -0.52, 0.14);
+    bow.rotation.x = Math.PI * 0.42;
+    armR.add(bow);
+    root.add(armL, armR);
+
+    const legL = new THREE.Mesh(this.geoSkelLimb, this.matBone);
+    legL.position.set(-0.14, 0.68, 0);
+    legL.castShadow = true;
+    const legR = new THREE.Mesh(this.geoSkelLimb, this.matBone);
+    legR.position.set(0.14, 0.68, 0);
+    legR.castShadow = true;
+    root.add(legL, legR);
+
+    const bodyMeshes: THREE.Mesh[] = [spine, rib1, rib2, pelvis, skull, armL, armR, legL, legR];
+    const actor = this.buildBaseActor('skeleton', root, bodyMeshes, [legL, legR], head, x, y, z, 8, 2.1, 0.52, 1.85);
+    actor.arms = [armL, armR];
+    return actor;
+  }
+
+  private createCreeper(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(0.75, 1, 0.75);
+    root.add(shadow);
+
+    const body = new THREE.Mesh(this.geoCreeperBody, this.matCreeperMain);
+    body.position.set(0, 0.78, 0);
+    body.castShadow = true;
+    const patch = new THREE.Mesh(this.geoCreeperPatch, this.matCreeperSpot);
+    patch.position.set(0, 0.7, 0);
+    root.add(body, patch);
+
+    const head = new THREE.Group();
+    head.position.set(0, 1.42, 0);
+    const skull = new THREE.Mesh(this.geoCreeperHead, this.matCreeperMain);
+    skull.castShadow = true;
+    const eyeL = new THREE.Mesh(this.geoEye, this.matBoneDark);
+    eyeL.scale.set(1.4, 1.4, 1);
+    eyeL.position.set(-0.13, 0.07, 0.26);
+    const eyeR = new THREE.Mesh(this.geoEye, this.matBoneDark);
+    eyeR.scale.set(1.4, 1.4, 1);
+    eyeR.position.set(0.13, 0.07, 0.26);
+    const frown = new THREE.Mesh(this.geoCreeperMouth, this.matBoneDark);
+    frown.position.set(0, -0.09, 0.26);
+    head.add(skull, eyeL, eyeR, frown);
+    root.add(head);
+
+    const legs: THREE.Mesh[] = [];
+    for (const [lx, ly, lz] of [
+      [-0.14, 0.38, 0.22],
+      [0.14, 0.38, 0.22],
+      [-0.14, 0.38, -0.22],
+      [0.14, 0.38, -0.22],
+    ]) {
+      const foot = new THREE.Mesh(this.geoCreeperFoot, this.matCreeperSpot);
+      foot.position.set(lx, ly, lz);
+      foot.castShadow = true;
+      root.add(foot);
+      legs.push(foot);
+    }
+
+    const bodyMeshes: THREE.Mesh[] = [body, patch, skull, ...legs];
+    return this.buildBaseActor('creeper', root, bodyMeshes, legs, head, x, y, z, 10, 2.2, 0.54, 1.72);
+  }
+
+  private createSpider(x: number, y: number, z: number): MobActor {
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
+    shadow.position.y = 0.025;
+    shadow.scale.set(1.3, 1, 1.25);
+    root.add(shadow);
+
+    const thorax = new THREE.Mesh(this.geoSpiderThorax, this.matSpiderBody);
+    thorax.position.set(0, 0.42, 0.04);
+    thorax.castShadow = true;
+    const abdomen = new THREE.Mesh(this.geoSpiderAbdomen, this.matSpiderBody);
+    abdomen.position.set(0, 0.48, -0.5);
+    abdomen.castShadow = true;
+    root.add(thorax, abdomen);
+
+    const head = new THREE.Group();
+    head.position.set(0, 0.42, 0.4);
+    const skull = new THREE.Mesh(this.geoSpiderHead, this.matSpiderBody);
+    skull.castShadow = true;
+    const eyeL1 = new THREE.Mesh(this.geoEye, this.matRedEye);
+    eyeL1.position.set(-0.12, 0.04, 0.23);
+    const eyeR1 = new THREE.Mesh(this.geoEye, this.matRedEye);
+    eyeR1.position.set(0.12, 0.04, 0.23);
+    const eyeL2 = new THREE.Mesh(this.geoEye, this.matRedEye);
+    eyeL2.scale.setScalar(0.65);
+    eyeL2.position.set(-0.2, 0.1, 0.2);
+    const eyeR2 = new THREE.Mesh(this.geoEye, this.matRedEye);
+    eyeR2.scale.setScalar(0.65);
+    eyeR2.position.set(0.2, 0.1, 0.2);
+    head.add(skull, eyeL1, eyeR1, eyeL2, eyeR2);
+    root.add(head);
+
+    const legs: THREE.Mesh[] = [];
+    const zOffsets = [0.22, 0.07, -0.08, -0.24];
+    for (let i = 0; i < 4; i++) {
+      const legR = new THREE.Mesh(this.geoSpiderLeg, this.matSpiderLeg);
+      legR.position.set(0.16, 0.42, zOffsets[i]);
+      legR.rotation.z = -0.55;
+      legR.rotation.y = (1.5 - i) * 0.24;
+      const legL = new THREE.Mesh(this.geoSpiderLeg, this.matSpiderLeg);
+      legL.position.set(-0.16, 0.42, zOffsets[i]);
+      legL.rotation.z = Math.PI + 0.55;
+      legL.rotation.y = -(1.5 - i) * 0.24;
+      root.add(legR, legL);
+      legs.push(legR, legL);
+    }
+
+    const bodyMeshes: THREE.Mesh[] = [thorax, abdomen, skull, ...legs];
+    return this.buildBaseActor('spider', root, bodyMeshes, legs, head, x, y, z, 7, 3.05, 0.85, 0.85);
+  }
+
+  private buildBaseActor(
+    kind: MobKind,
+    root: THREE.Group,
+    bodyMeshes: THREE.Mesh[],
+    legs: THREE.Mesh[],
+    head: THREE.Group,
+    x: number,
+    y: number,
+    z: number,
+    hp: number,
+    speed: number,
+    radius: number,
+    height: number,
+  ): MobActor {
+    const originalMats = bodyMeshes.map((m) => m.material as THREE.Material);
     return {
       id: this.nextMobId++,
-      kind: 'pig',
+      kind,
+      hostile: isHostileKind(kind),
+      angry: false,
       group: root,
       bodyMeshes,
       originalMats,
@@ -427,101 +1053,33 @@ export class WildlifeManager {
       vz: 0,
       yaw: Math.random() * Math.PI * 2,
       targetYaw: Math.random() * Math.PI * 2,
-      moveTimer: 1 + Math.random() * 3,
+      moveTimer: 1 + Math.random() * 2.5,
       moving: true,
       walkPhase: Math.random() * 6,
-      speed: 1.3,
+      speed,
       voiceCooldown: 0,
-      hp: 4,
-      maxHp: 4,
+      hp,
+      maxHp: hp,
+      radius,
+      height,
       hitFlashTimer: 0,
       panicTimer: 0,
+      attackCooldown: 0.6,
+      fuseTimer: 0,
+      hissPlayed: false,
     };
   }
 
-  private createChicken(x: number, y: number, z: number): MobActor {
-    const root = new THREE.Group();
-    root.position.set(x, y, z);
-
-    const shadow = new THREE.Mesh(this.geoShadow, this.matShadow);
-    shadow.position.y = 0.025;
-    shadow.scale.set(0.45, 1, 0.45);
-    root.add(shadow);
-
-    const body = new THREE.Mesh(this.geoChickBody, this.matFeather);
-    body.position.set(0, 0.4, 0);
-    body.castShadow = true;
-    root.add(body);
-
-    const wingL = new THREE.Mesh(this.geoChickWing, this.matFeather);
-    wingL.position.set(-0.22, 0.42, 0);
-    const wingR = new THREE.Mesh(this.geoChickWing, this.matFeather);
-    wingR.position.set(0.22, 0.42, 0);
-    root.add(wingL, wingR);
-
-    const head = new THREE.Group();
-    head.position.set(0, 0.56, 0.22);
-
-    const skull = new THREE.Mesh(this.geoChickHead, this.matFeather);
-    skull.position.set(0, 0.08, 0.04);
-    head.add(skull);
-
-    const beak = new THREE.Mesh(this.geoChickBeak, this.matBeak);
-    beak.position.set(0, 0.04, 0.19);
-    head.add(beak);
-
-    const comb = new THREE.Mesh(this.geoChickComb, this.matComb);
-    comb.position.set(0, 0.23, 0.05);
-    head.add(comb);
-
-    const eyeL = new THREE.Mesh(this.geoEye, this.matEye);
-    eyeL.scale.setScalar(0.65);
-    eyeL.position.set(-0.11, 0.11, 0.12);
-    const eyeR = new THREE.Mesh(this.geoEye, this.matEye);
-    eyeR.scale.setScalar(0.65);
-    eyeR.position.set(0.11, 0.11, 0.12);
-    head.add(eyeL, eyeR);
-    root.add(head);
-
-    const legL = new THREE.Mesh(this.geoChickLeg, this.matBeak);
-    legL.position.set(-0.1, 0.24, 0);
-    const legR = new THREE.Mesh(this.geoChickLeg, this.matBeak);
-    legR.position.set(0.1, 0.24, 0);
-    root.add(legL, legR);
-
-    const bodyMeshes: THREE.Mesh[] = [body, wingL, wingR, skull, legL, legR];
-    const originalMats = bodyMeshes.map((m) => m.material as THREE.Material);
-
-    return {
-      id: this.nextMobId++,
-      kind: 'chicken',
-      group: root,
-      bodyMeshes,
-      originalMats,
-      legs: [legL, legR],
-      wings: [wingL, wingR],
-      head,
-      x,
-      y,
-      z,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      yaw: Math.random() * Math.PI * 2,
-      targetYaw: Math.random() * Math.PI * 2,
-      moveTimer: 0.8 + Math.random() * 2.5,
-      moving: true,
-      walkPhase: Math.random() * 6,
-      speed: 1.55,
-      voiceCooldown: 0,
-      hp: 2,
-      maxHp: 2,
-      hitFlashTimer: 0,
-      panicTimer: 0,
-    };
+  /** Exposes mob positions for the top-down radar minimap */
+  public getRadarDots(): { x: number; z: number; hostile: boolean }[] {
+    return this.mobs.map((m) => ({
+      x: m.x,
+      z: m.z,
+      hostile: m.hostile || m.angry,
+    }));
   }
 
-  /** Ray-vs-AABB intersection to target animals cleanly for combat */
+  /** Ray-vs-AABB intersection to target animals & hostile monsters cleanly for combat */
   public raycastMob(
     ox: number,
     oy: number,
@@ -534,19 +1092,15 @@ export class WildlifeManager {
     let best: MobHitInfo | null = null;
 
     for (const m of this.mobs) {
-      const r = m.kind === 'chicken' ? 0.44 : m.kind === 'pig' ? 0.62 : 0.68;
-      const h = m.kind === 'chicken' ? 0.9 : m.kind === 'pig' ? 1.05 : 1.25;
-
-      const minX = m.x - r;
-      const maxX = m.x + r;
+      const minX = m.x - m.radius;
+      const maxX = m.x + m.radius;
       const minY = m.y;
-      const maxY = m.y + h;
-      const minZ = m.z - r;
-      const maxZ = m.z + r;
+      const maxY = m.y + m.height;
+      const minZ = m.z - m.radius;
+      const maxZ = m.z + m.radius;
 
       let tMin = 0;
       let tMax = maxDist;
-
       const axes: [number, number, number, number][] = [
         [ox, dx, minX, maxX],
         [oy, dy, minY, maxY],
@@ -578,15 +1132,62 @@ export class WildlifeManager {
       }
 
       if (!missed && tMin <= maxDist && (!best || tMin < best.distance)) {
-        const label = m.kind === 'sheep' ? 'Sheep' : m.kind === 'pig' ? 'Pig' : 'Chicken';
-        best = { mob: m, distance: tMin, label };
+        best = {
+          mob: m,
+          distance: tMin,
+          label: getMobLabel(m.kind),
+          hostile: m.hostile || m.angry,
+        };
       }
     }
 
     return best;
   }
 
-  /** Applies damage, red flash, directional knockback, panic flee, and drops on defeat */
+  /** Point-vs-AABB test used by Player Bow Arrows */
+  public hitMobAtPoint(px: number, py: number, pz: number): MobActor | null {
+    for (const m of this.mobs) {
+      if (
+        px >= m.x - m.radius - 0.15 &&
+        px <= m.x + m.radius + 0.15 &&
+        py >= m.y - 0.1 &&
+        py <= m.y + m.height + 0.15 &&
+        pz >= m.z - m.radius - 0.15 &&
+        pz <= m.z + m.radius + 0.15
+      ) {
+        return m;
+      }
+    }
+    return null;
+  }
+
+  private getDropsForMob(kind: MobKind): { drops: BlockId[]; xp: number } {
+    switch (kind) {
+      case 'sheep':
+        return { drops: [BlockId.RoastMutton, BlockId.WhiteWool], xp: 3 };
+      case 'pig':
+        return { drops: [BlockId.RoastPork, BlockId.RoastPork], xp: 3 };
+      case 'chicken':
+        return { drops: [BlockId.RoastChicken, BlockId.Arrow], xp: 2 };
+      case 'cow':
+        return { drops: [BlockId.RoastBeef, BlockId.RoastBeef, BlockId.Leather], xp: 4 };
+      case 'wolf':
+        return { drops: [BlockId.Bone], xp: 4 };
+      case 'zombie':
+        return {
+          drops: Math.random() < 0.4 ? [BlockId.RottenFlesh, BlockId.IronOre] : [BlockId.RottenFlesh],
+          xp: 6,
+        };
+      case 'skeleton':
+        return { drops: [BlockId.Bone, BlockId.Arrow, BlockId.Arrow], xp: 7 };
+      case 'creeper':
+        return { drops: [BlockId.Gunpowder, BlockId.Gunpowder], xp: 9 };
+      case 'spider':
+        return { drops: [BlockId.SpiderString, BlockId.SpiderString], xp: 6 };
+    }
+  }
+
+  /** Applies damage, red flash, directional knockback, anger/panic, and drops on defeat */
   public damageMob(
     mob: MobActor,
     damage: number,
@@ -598,36 +1199,43 @@ export class WildlifeManager {
 
     mob.hp -= Math.max(1, damage);
     mob.hitFlashTimer = 0.24;
-    mob.panicTimer = 4.2;
-    mob.moving = true;
-    mob.moveTimer = 3.5;
+
+    if (mob.kind === 'wolf') {
+      mob.angry = true;
+      if (mob.eyeMeshes) {
+        for (const e of mob.eyeMeshes) e.material = this.matRedEye;
+      }
+    } else if (!mob.hostile) {
+      mob.panicTimer = 4.2;
+      mob.moving = true;
+      mob.moveTimer = 3.5;
+    }
 
     const len = Math.hypot(knockDirX, knockDirZ) || 1;
     const kx = knockDirX / len;
     const kz = knockDirZ / len;
-    mob.vx = kx * 7.2;
-    mob.vz = kz * 7.2;
-    mob.vy = 5.4;
-    mob.targetYaw = Math.atan2(kx, kz);
+    mob.vx = kx * 7.4;
+    mob.vz = kz * 7.4;
+    mob.vy = 5.2;
+    if (!mob.hostile && !mob.angry) {
+      mob.targetYaw = Math.atan2(kx, kz);
+    }
 
     for (const mesh of mob.bodyMeshes) {
       mesh.material = this.matHurt;
     }
 
     if (mob.hp <= 0) {
-      const drops: BlockId[] =
-        mob.kind === 'sheep'
-          ? [BlockId.RoastMutton, BlockId.RedWool]
-          : mob.kind === 'pig'
-            ? [BlockId.RoastPork, BlockId.RoastPork]
-            : [BlockId.RoastChicken];
+      const loot = this.getDropsForMob(mob.kind);
       const res: MobDamageResult = {
         killed: true,
         kind: mob.kind,
+        hostile: mob.hostile || mob.angry,
         x: mob.x,
         y: mob.y + 0.55,
         z: mob.z,
-        drops,
+        drops: loot.drops,
+        xp: loot.xp,
       };
       this.group.remove(mob.group);
       this.mobs.splice(idx, 1);
@@ -637,39 +1245,78 @@ export class WildlifeManager {
     return {
       killed: false,
       kind: mob.kind,
+      hostile: mob.hostile || mob.angry,
       x: mob.x,
       y: mob.y + 0.55,
       z: mob.z,
       drops: [],
+      xp: 0,
     };
   }
 
-  /** Gently replenishes meadow wildlife at a comfortable distance if count drops low */
-  public ensurePopulation(world: VoxelWorld, playerX: number, playerZ: number) {
-    if (this.mobs.length >= 6) return;
-    const angle = Math.random() * Math.PI * 2;
-    const dist = 20 + Math.random() * 14;
-    const sx = Math.round(playerX + Math.cos(angle) * dist);
-    const sz = Math.round(playerZ + Math.sin(angle) * dist);
-    if (Math.abs(sx) > 48 || Math.abs(sz) > 48) return;
-    const sy = world.getSurfaceHeight(sx, sz);
-    if (sy <= WATER_LEVEL && world.preset !== 'flat') return;
-    const kinds: MobKind[] = ['sheep', 'pig', 'chicken'];
-    const kind = kinds[Math.floor(Math.random() * kinds.length)];
-    const actor =
-      kind === 'sheep'
-        ? this.createSheep(sx + 0.5, sy + 1, sz + 0.5)
-        : kind === 'pig'
-          ? this.createPig(sx + 0.5, sy + 1, sz + 0.5)
-          : this.createChicken(sx + 0.5, sy + 1, sz + 0.5);
-    this.mobs.push(actor);
-    this.group.add(actor.group);
+  /** Explosion splash damage against all mobs inside blast radius */
+  public damageInRadius(cx: number, cy: number, cz: number, radius: number, maxDmg = 14): MobDamageResult[] {
+    const results: MobDamageResult[] = [];
+    for (let i = this.mobs.length - 1; i >= 0; i--) {
+      const m = this.mobs[i];
+      const d = Math.hypot(m.x - cx, m.y + m.height * 0.5 - cy, m.z - cz);
+      if (d > radius) continue;
+      const dmg = Math.max(2, Math.round((1 - d / radius) * maxDmg));
+      const res = this.damageMob(m, dmg, m.x - cx, m.z - cz);
+      if (res) results.push(res);
+    }
+    return results;
   }
 
-  /** Gently nudges mobs if player greets them; returns kind if one reacted */
+  /** Replenishes both peaceful wildlife and lethal monsters (heavier waves at dusk/night, respecting lit safe zones) */
+  public ensurePopulation(world: VoxelWorld, playerX: number, playerZ: number, isNight: boolean) {
+    let passiveCount = 0;
+    let hostileCount = 0;
+    for (const m of this.mobs) {
+      if (m.hostile) hostileCount++;
+      else passiveCount++;
+    }
+
+    if (passiveCount < 9) {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = 18 + Math.random() * 16;
+      const sx = Math.round(playerX + Math.cos(angle) * dist);
+      const sz = Math.round(playerZ + Math.sin(angle) * dist);
+      const passives: MobKind[] = ['sheep', 'pig', 'chicken', 'cow', 'wolf'];
+      const kind = passives[Math.floor(Math.random() * passives.length)];
+      this.spawnMobAt(world, sx, sz, kind);
+    }
+
+    const desiredHostiles = isNight ? 9 : 4;
+    if (hostileCount < desiredHostiles) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const angle = Math.random() * Math.PI * 2;
+        const dist = 16 + Math.random() * 18;
+        const sx = Math.round(playerX + Math.cos(angle) * dist);
+        const sz = Math.round(playerZ + Math.sin(angle) * dist);
+        if (Math.abs(sx) > 48 || Math.abs(sz) > 48) continue;
+
+        // Avoid spawning right inside well-lit Torch/Lantern safe zones!
+        let nearLight = false;
+        for (const [lx, , lz] of world.lightSources.values()) {
+          if (Math.hypot(lx - sx, lz - sz) < 7.0) {
+            nearLight = true;
+            break;
+          }
+        }
+        if (nearLight) continue;
+
+        const hostiles: MobKind[] = ['zombie', 'skeleton', 'creeper', 'spider'];
+        const kind = hostiles[Math.floor(Math.random() * hostiles.length)];
+        if (this.spawnMobAt(world, sx, sz, kind)) break;
+      }
+    }
+  }
+
+  /** Gently nudges passive mobs if player greets them */
   public interactNear(px: number, py: number, pz: number): { kind: MobKind; x: number; y: number; z: number } | null {
     for (const m of this.mobs) {
-      if (m.voiceCooldown > 0) continue;
+      if (m.hostile || m.angry || m.voiceCooldown > 0) continue;
       const dist = Math.hypot(m.x - px, m.y - py, m.z - pz);
       if (dist < 2.6) {
         m.vy = 5.4;
@@ -683,10 +1330,22 @@ export class WildlifeManager {
     return null;
   }
 
-  public update(dt: number, world: VoxelWorld) {
-    for (const m of this.mobs) {
+  public update(
+    dt: number,
+    world: VoxelWorld,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    canHarmPlayer: boolean,
+    callbacks?: MobUpdateCallbacks,
+  ) {
+    for (let idx = this.mobs.length - 1; idx >= 0; idx--) {
+      const m = this.mobs[idx];
       if (m.voiceCooldown > 0) m.voiceCooldown = Math.max(0, m.voiceCooldown - dt);
+      if (m.attackCooldown > 0) m.attackCooldown = Math.max(0, m.attackCooldown - dt);
+      if (m.panicTimer > 0) m.panicTimer = Math.max(0, m.panicTimer - dt);
 
+      // Hit flash recovery
       if (m.hitFlashTimer > 0) {
         m.hitFlashTimer -= dt;
         if (m.hitFlashTimer <= 0) {
@@ -697,19 +1356,15 @@ export class WildlifeManager {
         }
       }
 
-      if (m.panicTimer > 0) {
-        m.panicTimer = Math.max(0, m.panicTimer - dt);
-      }
-
-      // Apply knockback velocity with friction
+      // Knockback velocity with wall safety
       if (Math.abs(m.vx) > 0.05 || Math.abs(m.vz) > 0.05) {
         const kx = m.x + m.vx * dt;
         const kz = m.z + m.vz * dt;
-        if (
-          !BLOCKS[world.getBlock(Math.floor(kx), Math.floor(m.y + 0.35), Math.floor(kz))]?.solid &&
-          Math.abs(kx) < 52 &&
-          Math.abs(kz) < 52
-        ) {
+        const blocked =
+          BLOCKS[world.getBlock(Math.floor(kx), Math.floor(m.y + 0.35), Math.floor(kz))]?.solid ||
+          (m.height > 1.3 &&
+            BLOCKS[world.getBlock(Math.floor(kx), Math.floor(m.y + 1.35), Math.floor(kz))]?.solid);
+        if (!blocked && Math.abs(kx) < 52 && Math.abs(kz) < 52) {
           m.x = kx;
           m.z = kz;
         }
@@ -718,51 +1373,168 @@ export class WildlifeManager {
         m.vz *= drag;
       }
 
-      m.moveTimer -= dt;
-      if (m.moveTimer <= 0) {
-        m.moving = m.panicTimer > 0 ? true : Math.random() > 0.32;
-        m.moveTimer = m.panicTimer > 0 ? 1.2 : m.moving ? 2.0 + Math.random() * 3.2 : 1.4 + Math.random() * 2.2;
-        if (m.moving) {
-          m.targetYaw = m.yaw + (Math.random() - 0.5) * Math.PI * 1.4;
+      const dxP = playerX - m.x;
+      const dyP = playerY - m.y;
+      const dzP = playerZ - m.z;
+      const horizDist = Math.hypot(dxP, dzP);
+      const dist3D = Math.hypot(dxP, dyP, dzP);
+
+      const isAggressive = (m.hostile || m.angry) && canHarmPlayer && dist3D < 22;
+
+      // Creeper fuse logic (lethal!)
+      if (m.kind === 'creeper') {
+        if (isAggressive && dist3D < 3.4) {
+          if (!m.hissPlayed) {
+            m.hissPlayed = true;
+            callbacks?.onCreeperHiss(m.x, m.y + 1, m.z);
+          }
+          m.fuseTimer += dt;
+          const flash = Math.sin(m.fuseTimer * 36) > 0;
+          if (m.hitFlashTimer <= 0) {
+            for (let i = 0; i < m.bodyMeshes.length; i++) {
+              m.bodyMeshes[i].material = flash ? this.matFlashWhite : m.originalMats[i];
+            }
+          }
+          const swell = 1 + m.fuseTimer * 0.24;
+          m.group.scale.set(swell, 1 + m.fuseTimer * 0.14, swell);
+
+          if (m.fuseTimer >= 1.45) {
+            const ex = m.x;
+            const ey = m.y + 0.8;
+            const ez = m.z;
+            this.group.remove(m.group);
+            this.mobs.splice(idx, 1);
+            callbacks?.onCreeperExplode(ex, ey, ez);
+            continue;
+          }
+        } else if (m.fuseTimer > 0) {
+          m.fuseTimer = Math.max(0, m.fuseTimer - dt * 1.5);
+          m.group.scale.setScalar(1 + m.fuseTimer * 0.12);
+          if (m.fuseTimer === 0) {
+            m.hissPlayed = false;
+            m.group.scale.setScalar(1);
+            if (m.hitFlashTimer <= 0) {
+              for (let i = 0; i < m.bodyMeshes.length; i++) {
+                m.bodyMeshes[i].material = m.originalMats[i];
+              }
+            }
+          }
         }
       }
 
+      // AI Steering: Aggressive Chase / Ranged Strafe vs Peaceful Wandering
+      let desiredMove = false;
+      let moveSpeed = m.speed;
+
+      if (isAggressive) {
+        m.targetYaw = Math.atan2(dxP, dzP);
+        if (m.kind === 'skeleton') {
+          if (horizDist > 11.5) {
+            desiredMove = true;
+          } else if (horizDist < 5.5) {
+            // Back away slightly while aiming
+            m.targetYaw = Math.atan2(-dxP, -dzP);
+            desiredMove = true;
+            moveSpeed = m.speed * 0.72;
+          } else {
+            desiredMove = false;
+          }
+          // Shoot arrow at player!
+          if (dist3D < 17 && m.attackCooldown <= 0 && callbacks) {
+            m.attackCooldown = 2.15;
+            const ox = m.x;
+            const oy = m.y + 1.48;
+            const oz = m.z;
+            const aimY = playerY + 1.15 - oy + dist3D * 0.095; // lead gravity drop
+            const len = Math.hypot(dxP, aimY, dzP) || 1;
+            callbacks.onShootArrow(ox, oy, oz, dxP / len, aimY / len, dzP / len);
+          }
+        } else if (m.kind === 'creeper') {
+          desiredMove = dist3D > 2.3;
+        } else {
+          // Zombie, Spider, Angry Wolf pursue directly
+          desiredMove = dist3D > 1.35;
+          if (m.kind === 'spider' && dist3D < 4.4 && dist3D > 1.7 && Math.abs(m.vy) < 0.05) {
+            // Spider pounce leap!
+            const lLen = Math.hypot(dxP, dzP) || 1;
+            m.vx += (dxP / lLen) * 5.2;
+            m.vz += (dzP / lLen) * 5.2;
+            m.vy = 5.1;
+          }
+          // Melee strike on contact
+          if (dist3D < (m.kind === 'spider' ? 1.85 : 1.72) && m.attackCooldown <= 0 && callbacks) {
+            m.attackCooldown = m.kind === 'spider' ? 0.9 : 1.05;
+            const dmg = m.kind === 'zombie' ? 3 : m.kind === 'spider' ? 3 : 2;
+            const lLen = Math.hypot(dxP, dzP) || 1;
+            callbacks.onPlayerMeleeHit(dmg, dxP / lLen, dzP / lLen, getMobLabel(m.kind), m.kind);
+          }
+        }
+      } else {
+        m.moveTimer -= dt;
+        if (m.moveTimer <= 0) {
+          m.moving = m.panicTimer > 0 ? true : Math.random() > 0.34;
+          m.moveTimer = m.panicTimer > 0 ? 1.2 : m.moving ? 2.0 + Math.random() * 3.0 : 1.4 + Math.random() * 2.2;
+          if (m.moving) {
+            m.targetYaw = m.yaw + (Math.random() - 0.5) * Math.PI * 1.4;
+          }
+        }
+        desiredMove = m.moving;
+        moveSpeed = m.panicTimer > 0 ? m.speed * 2.15 : m.speed * (m.hostile ? 0.65 : 1.0);
+      }
+
+      // Smooth yaw turn
       let yawDiff = m.targetYaw - m.yaw;
       while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
       while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-      m.yaw += yawDiff * (1 - Math.exp(-(m.panicTimer > 0 ? 10 : 5) * dt));
+      m.yaw += yawDiff * (1 - Math.exp(-(isAggressive || m.panicTimer > 0 ? 10 : 5) * dt));
 
-      const activeSpeed = m.panicTimer > 0 ? m.speed * 2.15 : m.speed;
-
-      if (m.moving) {
-        const nx = m.x + Math.sin(m.yaw) * activeSpeed * dt;
-        const nz = m.z + Math.cos(m.yaw) * activeSpeed * dt;
-        const groundY = world.findGroundBelow(nx, m.y + 0.6, nz);
+      if (desiredMove) {
+        const nx = m.x + Math.sin(m.yaw) * moveSpeed * dt;
+        const nz = m.z + Math.cos(m.yaw) * moveSpeed * dt;
+        const groundY = world.findGroundBelow(nx, m.y + 0.5, nz);
         const topBlock = world.getBlock(Math.floor(nx), groundY, Math.floor(nz));
-        const headClear = !BLOCKS[world.getBlock(Math.floor(nx), groundY + 1, Math.floor(nz))]?.solid;
+        const footClear = !BLOCKS[world.getBlock(Math.floor(nx), groundY + 1, Math.floor(nz))]?.solid;
+        const headClear =
+          m.height <= 1.1 || !BLOCKS[world.getBlock(Math.floor(nx), groundY + 2, Math.floor(nz))]?.solid;
         const heightDelta = groundY + 1 - m.y;
 
         if (
+          footClear &&
           headClear &&
           topBlock !== BlockId.Water &&
           (groundY > WATER_LEVEL || world.preset === 'flat') &&
           heightDelta <= 1.05 &&
-          heightDelta >= -1.5 &&
+          heightDelta >= -1.8 &&
           Math.abs(nx) < 52 &&
           Math.abs(nz) < 52
         ) {
           m.x = nx;
           m.z = nz;
-          if (heightDelta > 0.15 && Math.abs(m.vy) < 0.01) {
-            m.vy = 4.9;
+          if (heightDelta > 0.15 && Math.abs(m.vy) < 0.05) {
+            m.vy = 5.1;
           }
-        } else {
+        } else if (!isAggressive) {
           m.targetYaw += Math.PI * 0.78;
+        } else {
+          // Hostile sidestep around obstacle
+          const sideX = m.x + Math.cos(m.yaw) * moveSpeed * 0.65 * dt;
+          const sideZ = m.z - Math.sin(m.yaw) * moveSpeed * 0.65 * dt;
+          if (!BLOCKS[world.getBlock(Math.floor(sideX), Math.floor(m.y + 0.5), Math.floor(sideZ))]?.solid) {
+            m.x = sideX;
+            m.z = sideZ;
+          }
         }
 
-        m.walkPhase += dt * (m.kind === 'chicken' ? 11 : 7.5) * (m.panicTimer > 0 ? 1.7 : 1);
-        const swing = Math.sin(m.walkPhase) * 0.45;
-        if (m.legs.length === 4) {
+        const strideRate = m.kind === 'chicken' || m.kind === 'spider' ? 12 : 7.8;
+        m.walkPhase += dt * strideRate * (m.panicTimer > 0 ? 1.6 : 1);
+        const swing = Math.sin(m.walkPhase) * 0.48;
+        if (m.kind === 'spider') {
+          for (let li = 0; li < m.legs.length; li++) {
+            const side = li % 2 === 0 ? 1 : -1;
+            const phase = li % 4 < 2 ? swing : -swing;
+            m.legs[li].rotation.y = side * ((1.5 - Math.floor(li / 2)) * 0.24 + phase * 0.45);
+          }
+        } else if (m.legs.length === 4) {
           m.legs[0].rotation.x = swing;
           m.legs[1].rotation.x = -swing;
           m.legs[2].rotation.x = -swing;
@@ -771,16 +1543,24 @@ export class WildlifeManager {
           m.legs[0].rotation.x = swing;
           m.legs[1].rotation.x = -swing;
         }
-        m.head.rotation.x = Math.sin(m.walkPhase * 0.6) * 0.1;
+        m.head.rotation.x = isAggressive ? 0 : Math.sin(m.walkPhase * 0.6) * 0.1;
       } else {
         m.walkPhase += dt * 2.0;
-        m.head.rotation.x = 0.25 + Math.sin(m.walkPhase) * 0.12;
-        for (const leg of m.legs) {
-          leg.rotation.x *= 1 - Math.exp(-10 * dt);
+        m.head.rotation.x = isAggressive ? 0 : 0.2 + Math.sin(m.walkPhase) * 0.1;
+        if (m.kind !== 'spider') {
+          for (const leg of m.legs) {
+            leg.rotation.x *= 1 - Math.exp(-10 * dt);
+          }
         }
       }
 
-      // Chicken wing flutter when hopping
+      // Zombie subtle menacing arm bob
+      if (m.kind === 'zombie' && m.arms) {
+        const armBob = Math.sin(m.walkPhase * 0.65) * 0.1;
+        m.arms[0].rotation.x = -Math.PI * 0.46 + armBob;
+        m.arms[1].rotation.x = -Math.PI * 0.46 - armBob;
+      }
+
       if (m.wings) {
         const flutter = m.vy > 0.2 || m.panicTimer > 0 ? Math.sin(performance.now() * 0.04) * 0.65 + 0.45 : 0;
         m.wings[0].rotation.z = flutter;
@@ -808,10 +1588,175 @@ export class WildlifeManager {
   }
 }
 
+interface ArrowEntity {
+  group: THREE.Group;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  fromPlayer: boolean;
+  damage: number;
+  age: number;
+}
+
 /**
- * First-person composite viewmodel: renders the exact held Tool (Iron Sword, Iron Pickaxe,
- * Diamond Pickaxe, Timber Axe, Iron Shovel, Iron Hoe), held pixel Item/Food/Plant card,
- * OR textured 3D Voxel Block with articulated forearm, swing physics & eating bob.
+ * Physical 3D voxel arrow projectiles fired by Skeletons and the Player's Hunting Bow.
+ */
+export class ProjectileManager {
+  public readonly group = new THREE.Group();
+  private arrows: ArrowEntity[] = [];
+  private shaftGeo: THREE.BoxGeometry;
+  private tipGeo: THREE.BoxGeometry;
+  private finGeo: THREE.BoxGeometry;
+  private shaftMat: THREE.MeshStandardMaterial;
+  private tipMat: THREE.MeshStandardMaterial;
+  private finMat: THREE.MeshStandardMaterial;
+
+  constructor() {
+    this.shaftGeo = new THREE.BoxGeometry(0.045, 0.045, 0.68);
+    this.tipGeo = new THREE.BoxGeometry(0.08, 0.08, 0.14);
+    this.finGeo = new THREE.BoxGeometry(0.14, 0.14, 0.14);
+    this.shaftMat = new THREE.MeshStandardMaterial({ color: 0x8c5e32, roughness: 0.85 });
+    this.tipMat = new THREE.MeshStandardMaterial({ color: 0xd9e2ec, roughness: 0.25, metalness: 0.85 });
+    this.finMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.9 });
+  }
+
+  public spawnArrow(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    speed: number,
+    fromPlayer: boolean,
+    damage: number,
+  ) {
+    if (this.arrows.length >= 36) {
+      const oldest = this.arrows.shift();
+      if (oldest) this.group.remove(oldest.group);
+    }
+
+    const root = new THREE.Group();
+    const shaft = new THREE.Mesh(this.shaftGeo, this.shaftMat);
+    const tip = new THREE.Mesh(this.tipGeo, this.tipMat);
+    tip.position.z = 0.36;
+    const fin = new THREE.Mesh(this.finGeo, this.finMat);
+    fin.position.z = -0.32;
+    root.add(shaft, tip, fin);
+    root.position.set(ox, oy, oz);
+    this.group.add(root);
+
+    const len = Math.hypot(dx, dy, dz) || 1;
+    const vx = (dx / len) * speed;
+    const vy = (dy / len) * speed;
+    const vz = (dz / len) * speed;
+
+    this.arrows.push({
+      group: root,
+      x: ox,
+      y: oy,
+      z: oz,
+      vx,
+      vy,
+      vz,
+      fromPlayer,
+      damage,
+      age: 0,
+    });
+  }
+
+  public update(
+    dt: number,
+    world: VoxelWorld,
+    wildlife: WildlifeManager,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    canHarmPlayer: boolean,
+    onHitPlayer: (damage: number, knockX: number, knockZ: number) => void,
+    onHitMob: (mob: MobActor, damage: number, knockX: number, knockZ: number, hitX: number, hitY: number, hitZ: number) => void,
+    onHitBlock: (x: number, y: number, z: number) => void,
+  ) {
+    for (let i = this.arrows.length - 1; i >= 0; i--) {
+      const a = this.arrows[i];
+      a.age += dt;
+      if (a.age > 4.5) {
+        this.group.remove(a.group);
+        this.arrows.splice(i, 1);
+        continue;
+      }
+
+      a.vy -= 12.5 * dt;
+      const steps = 3;
+      const sDt = dt / steps;
+      let removed = false;
+
+      for (let s = 0; s < steps; s++) {
+        a.x += a.vx * sDt;
+        a.y += a.vy * sDt;
+        a.z += a.vz * sDt;
+
+        // Solid block impact
+        const block = world.getBlock(a.x, a.y, a.z);
+        if (BLOCKS[block]?.solid) {
+          onHitBlock(a.x, a.y, a.z);
+          removed = true;
+          break;
+        }
+
+        if (a.fromPlayer) {
+          const hitMob = wildlife.hitMobAtPoint(a.x, a.y, a.z);
+          if (hitMob) {
+            onHitMob(hitMob, a.damage, a.vx, a.vz, a.x, a.y, a.z);
+            removed = true;
+            break;
+          }
+        } else if (canHarmPlayer) {
+          const dx = Math.abs(a.x - playerX);
+          const dz = Math.abs(a.z - playerZ);
+          if (dx < 0.45 && dz < 0.45 && a.y >= playerY && a.y <= playerY + 1.75) {
+            onHitPlayer(a.damage, a.vx, a.vz);
+            removed = true;
+            break;
+          }
+        }
+      }
+
+      if (removed) {
+        this.group.remove(a.group);
+        this.arrows.splice(i, 1);
+        continue;
+      }
+
+      a.group.position.set(a.x, a.y, a.z);
+      a.group.lookAt(a.x + a.vx, a.y + a.vy, a.z + a.vz);
+    }
+  }
+
+  public clear() {
+    for (const a of this.arrows) {
+      this.group.remove(a.group);
+    }
+    this.arrows = [];
+  }
+
+  public dispose() {
+    this.clear();
+    this.shaftGeo.dispose();
+    this.tipGeo.dispose();
+    this.finGeo.dispose();
+    this.shaftMat.dispose();
+    this.tipMat.dispose();
+    this.finMat.dispose();
+  }
+}
+
+/**
+ * First-person composite viewmodel: renders exact held Tools/Swords/Bow,
+ * held pixel Item/Food/Plant/Torch cards, OR textured 3D Voxel Blocks.
  */
 export class FirstPersonViewmodel {
   public readonly group = new THREE.Group();
@@ -822,17 +1767,23 @@ export class FirstPersonViewmodel {
   private itemCardMat: THREE.MeshBasicMaterial;
   private itemTextures: Record<number, THREE.CanvasTexture>;
 
+  private stonePickGroup = new THREE.Group();
   private ironPickGroup = new THREE.Group();
   private diamondPickGroup = new THREE.Group();
   private axeGroup = new THREE.Group();
+  private diamondAxeGroup = new THREE.Group();
   private shovelGroup = new THREE.Group();
   private hoeGroup = new THREE.Group();
-  private swordGroup = new THREE.Group();
+  private woodSwordGroup = new THREE.Group();
+  private stoneSwordGroup = new THREE.Group();
+  private ironSwordGroup = new THREE.Group();
+  private diamondSwordGroup = new THREE.Group();
+  private bowGroup = new THREE.Group();
 
   private geometries: THREE.BufferGeometry[] = [];
   private materials: THREE.Material[] = [];
 
-  private currentItem: BlockId = BlockId.Grass;
+  private currentItem: BlockId = BlockId.IronSword;
   private swingTimer = 0;
   private eatTimer = 0;
   private bobPhase = 0;
@@ -851,6 +1802,8 @@ export class FirstPersonViewmodel {
     const skinMat = new THREE.MeshStandardMaterial({ color: 0xd5a47d, roughness: 0.72, metalness: 0.0 });
     const woodMat = new THREE.MeshStandardMaterial({ color: 0x7c552e, roughness: 0.86, metalness: 0.0 });
     const leatherMat = new THREE.MeshStandardMaterial({ color: 0x452d1c, roughness: 0.92, metalness: 0.0 });
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x8f969e, roughness: 0.72, metalness: 0.1 });
+    const stoneEdgeMat = new THREE.MeshStandardMaterial({ color: 0xb8c0c8, roughness: 0.62, metalness: 0.15 });
     const ironMat = new THREE.MeshStandardMaterial({ color: 0xc8d2dc, roughness: 0.25, metalness: 0.82 });
     const ironEdgeMat = new THREE.MeshStandardMaterial({ color: 0xe6eff7, roughness: 0.15, metalness: 0.92 });
     const goldGuardMat = new THREE.MeshStandardMaterial({ color: 0xd99b26, roughness: 0.28, metalness: 0.75 });
@@ -862,17 +1815,21 @@ export class FirstPersonViewmodel {
       metalness: 0.45,
     });
     const timberBladeMat = new THREE.MeshStandardMaterial({ color: 0xb88b4e, roughness: 0.75, metalness: 0.05 });
+    const stringMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.9 });
 
     this.materials.push(
       sleeveMat,
       skinMat,
       woodMat,
       leatherMat,
+      stoneMat,
+      stoneEdgeMat,
       ironMat,
       ironEdgeMat,
       goldGuardMat,
       diamondMat,
       timberBladeMat,
+      stringMat,
     );
 
     // Forearm & Cuff
@@ -904,7 +1861,7 @@ export class FirstPersonViewmodel {
     this.blockMesh.rotation.set(0.12, -0.58, 0.08);
     this.swingAnchor.add(this.blockMesh);
 
-    // Held flat pixel item card (Food, Seeds, Wheat, Sapling, Flowers)
+    // Held flat pixel item card (Food, Seeds, Wheat, Sapling, Flowers, Torch, Mob drops)
     const cardGeo = new THREE.PlaneGeometry(0.32, 0.32);
     this.geometries.push(cardGeo);
     this.itemCardMat = new THREE.MeshBasicMaterial({
@@ -919,7 +1876,7 @@ export class FirstPersonViewmodel {
     this.itemCardMesh.visible = false;
     this.swingAnchor.add(this.itemCardMesh);
 
-    // Shared tool handle geometries
+    // Tool geometries
     const handleGeo = new THREE.BoxGeometry(0.045, 0.44, 0.045);
     const pommelGeo = new THREE.BoxGeometry(0.06, 0.07, 0.06);
     const collarGeo = new THREE.BoxGeometry(0.075, 0.08, 0.075);
@@ -936,6 +1893,8 @@ export class FirstPersonViewmodel {
     const swordGuardGeo = new THREE.BoxGeometry(0.055, 0.045, 0.2);
     const swordBladeGeo = new THREE.BoxGeometry(0.028, 0.44, 0.09);
     const swordTipGeo = new THREE.BoxGeometry(0.024, 0.08, 0.055);
+    const bowLimbGeo = new THREE.BoxGeometry(0.045, 0.28, 0.055);
+    const bowStringGeo = new THREE.BoxGeometry(0.015, 0.56, 0.015);
 
     this.geometries.push(
       handleGeo,
@@ -954,57 +1913,86 @@ export class FirstPersonViewmodel {
       swordGuardGeo,
       swordBladeGeo,
       swordTipGeo,
+      bowLimbGeo,
+      bowStringGeo,
     );
 
     const buildPickaxe = (target: THREE.Group, headMat: THREE.Material, tipMat: THREE.Material) => {
       target.add(new THREE.Mesh(handleGeo, woodMat));
       const p = new THREE.Mesh(pommelGeo, leatherMat);
       p.position.y = -0.21;
-      target.add(p);
       const col = new THREE.Mesh(collarGeo, headMat);
       col.position.y = 0.19;
-      target.add(col);
       const hc = new THREE.Mesh(headCenterGeo, headMat);
       hc.position.y = 0.21;
-      target.add(hc);
       const pf = new THREE.Mesh(prongGeo, headMat);
       pf.position.set(0, 0.18, -0.13);
       pf.rotation.x = 0.42;
       const pb = new THREE.Mesh(prongGeo, headMat);
       pb.position.set(0, 0.18, 0.13);
       pb.rotation.x = -0.42;
-      target.add(pf, pb);
       const tf = new THREE.Mesh(tipGeo, tipMat);
       tf.position.set(0, 0.13, -0.2);
       tf.rotation.x = 0.72;
       const tb = new THREE.Mesh(tipGeo, tipMat);
       tb.position.set(0, 0.13, 0.2);
       tb.rotation.x = -0.72;
-      target.add(tf, tb);
+      target.add(p, col, hc, pf, pb, tf, tb);
       target.position.set(-0.04, 0.12, -0.05);
       target.rotation.set(-0.35, -0.18, 0.22);
       target.visible = false;
       this.swingAnchor.add(target);
     };
 
+    const buildAxe = (target: THREE.Group, bladeMat: THREE.Material, edgeMat: THREE.Material) => {
+      target.add(new THREE.Mesh(handleGeo, woodMat));
+      const pom = new THREE.Mesh(pommelGeo, leatherMat);
+      pom.position.y = -0.21;
+      const col = new THREE.Mesh(collarGeo, bladeMat);
+      col.position.y = 0.18;
+      const blade = new THREE.Mesh(axeBladeGeo, bladeMat);
+      blade.position.set(0, 0.17, -0.1);
+      const edge = new THREE.Mesh(axeEdgeGeo, edgeMat);
+      edge.position.set(0, 0.16, -0.18);
+      target.add(pom, col, blade, edge);
+      target.position.set(-0.04, 0.12, -0.05);
+      target.rotation.set(-0.32, -0.15, 0.2);
+      target.visible = false;
+      this.swingAnchor.add(target);
+    };
+
+    const buildSword = (
+      target: THREE.Group,
+      bladeMat: THREE.Material,
+      edgeMat: THREE.Material,
+      guardMat: THREE.Material,
+    ) => {
+      const sGrip = new THREE.Mesh(swordGripGeo, leatherMat);
+      sGrip.position.y = -0.1;
+      const sPommel = new THREE.Mesh(pommelGeo, guardMat);
+      sPommel.position.y = -0.2;
+      const sGuard = new THREE.Mesh(swordGuardGeo, guardMat);
+      sGuard.position.y = 0.0;
+      const sBlade = new THREE.Mesh(swordBladeGeo, bladeMat);
+      sBlade.position.y = 0.24;
+      const sTip = new THREE.Mesh(swordTipGeo, edgeMat);
+      sTip.position.y = 0.49;
+      target.add(sGrip, sPommel, sGuard, sBlade, sTip);
+      target.position.set(-0.04, 0.08, -0.08);
+      target.rotation.set(-0.42, -0.16, 0.2);
+      target.visible = false;
+      this.swingAnchor.add(target);
+    };
+
+    buildPickaxe(this.stonePickGroup, stoneMat, stoneEdgeMat);
     buildPickaxe(this.ironPickGroup, ironMat, ironEdgeMat);
     buildPickaxe(this.diamondPickGroup, diamondMat, diamondMat);
-
-    // Timber Axe
-    this.axeGroup.add(new THREE.Mesh(handleGeo, woodMat));
-    const axePommel = new THREE.Mesh(pommelGeo, leatherMat);
-    axePommel.position.y = -0.21;
-    const axeCollar = new THREE.Mesh(collarGeo, ironMat);
-    axeCollar.position.y = 0.18;
-    const axeBlade = new THREE.Mesh(axeBladeGeo, timberBladeMat);
-    axeBlade.position.set(0, 0.17, -0.1);
-    const axeEdge = new THREE.Mesh(axeEdgeGeo, ironEdgeMat);
-    axeEdge.position.set(0, 0.16, -0.18);
-    this.axeGroup.add(axePommel, axeCollar, axeBlade, axeEdge);
-    this.axeGroup.position.set(-0.04, 0.12, -0.05);
-    this.axeGroup.rotation.set(-0.32, -0.15, 0.2);
-    this.axeGroup.visible = false;
-    this.swingAnchor.add(this.axeGroup);
+    buildAxe(this.axeGroup, timberBladeMat, ironEdgeMat);
+    buildAxe(this.diamondAxeGroup, diamondMat, diamondMat);
+    buildSword(this.woodSwordGroup, timberBladeMat, timberBladeMat, woodMat);
+    buildSword(this.stoneSwordGroup, stoneMat, stoneEdgeMat, stoneMat);
+    buildSword(this.ironSwordGroup, ironMat, ironEdgeMat, goldGuardMat);
+    buildSword(this.diamondSwordGroup, diamondMat, diamondMat, goldGuardMat);
 
     // Iron Shovel
     this.shovelGroup.add(new THREE.Mesh(handleGeo, woodMat));
@@ -1038,22 +2026,22 @@ export class FirstPersonViewmodel {
     this.hoeGroup.visible = false;
     this.swingAnchor.add(this.hoeGroup);
 
-    // Iron Sword
-    const sGrip = new THREE.Mesh(swordGripGeo, leatherMat);
-    sGrip.position.y = -0.1;
-    const sPommel = new THREE.Mesh(pommelGeo, ironMat);
-    sPommel.position.y = -0.2;
-    const sGuard = new THREE.Mesh(swordGuardGeo, goldGuardMat);
-    sGuard.position.y = 0.0;
-    const sBlade = new THREE.Mesh(swordBladeGeo, ironMat);
-    sBlade.position.y = 0.24;
-    const sTip = new THREE.Mesh(swordTipGeo, ironEdgeMat);
-    sTip.position.y = 0.49;
-    this.swordGroup.add(sGrip, sPommel, sGuard, sBlade, sTip);
-    this.swordGroup.position.set(-0.04, 0.08, -0.08);
-    this.swordGroup.rotation.set(-0.42, -0.16, 0.2);
-    this.swordGroup.visible = false;
-    this.swingAnchor.add(this.swordGroup);
+    // Hunting Bow
+    const bowCenter = new THREE.Mesh(swordGripGeo, leatherMat);
+    bowCenter.position.set(0, 0.05, -0.12);
+    const bowTop = new THREE.Mesh(bowLimbGeo, woodMat);
+    bowTop.position.set(0, 0.24, -0.05);
+    bowTop.rotation.x = 0.45;
+    const bowBot = new THREE.Mesh(bowLimbGeo, woodMat);
+    bowBot.position.set(0, -0.14, -0.05);
+    bowBot.rotation.x = -0.45;
+    const bowStr = new THREE.Mesh(bowStringGeo, stringMat);
+    bowStr.position.set(0, 0.05, 0.02);
+    this.bowGroup.add(bowCenter, bowTop, bowBot, bowStr);
+    this.bowGroup.position.set(-0.08, 0.08, -0.06);
+    this.bowGroup.rotation.set(-0.08, -0.18, 0.14);
+    this.bowGroup.visible = false;
+    this.swingAnchor.add(this.bowGroup);
 
     this.setHeldItem(BlockId.IronSword);
   }
@@ -1093,28 +2081,61 @@ export class FirstPersonViewmodel {
   private syncVisibility(forcePick: boolean) {
     this.blockMesh.visible = false;
     this.itemCardMesh.visible = false;
+    this.stonePickGroup.visible = false;
     this.ironPickGroup.visible = false;
     this.diamondPickGroup.visible = false;
     this.axeGroup.visible = false;
+    this.diamondAxeGroup.visible = false;
     this.shovelGroup.visible = false;
     this.hoeGroup.visible = false;
-    this.swordGroup.visible = false;
+    this.woodSwordGroup.visible = false;
+    this.stoneSwordGroup.visible = false;
+    this.ironSwordGroup.visible = false;
+    this.diamondSwordGroup.visible = false;
+    this.bowGroup.visible = false;
 
     const def = BLOCKS[this.currentItem];
 
-    if (this.currentItem === BlockId.IronPickaxe) {
-      this.ironPickGroup.visible = true;
-    } else if (this.currentItem === BlockId.DiamondPickaxe) {
-      this.diamondPickGroup.visible = true;
-    } else if (this.currentItem === BlockId.WoodAxe) {
-      this.axeGroup.visible = true;
-    } else if (this.currentItem === BlockId.IronShovel) {
-      this.shovelGroup.visible = true;
-    } else if (this.currentItem === BlockId.IronHoe) {
-      this.hoeGroup.visible = true;
-    } else if (this.currentItem === BlockId.IronSword) {
-      this.swordGroup.visible = true;
-    } else if (forcePick) {
+    switch (this.currentItem) {
+      case BlockId.StonePickaxe:
+        this.stonePickGroup.visible = true;
+        return;
+      case BlockId.IronPickaxe:
+        this.ironPickGroup.visible = true;
+        return;
+      case BlockId.DiamondPickaxe:
+        this.diamondPickGroup.visible = true;
+        return;
+      case BlockId.WoodAxe:
+        this.axeGroup.visible = true;
+        return;
+      case BlockId.DiamondAxe:
+        this.diamondAxeGroup.visible = true;
+        return;
+      case BlockId.IronShovel:
+        this.shovelGroup.visible = true;
+        return;
+      case BlockId.IronHoe:
+        this.hoeGroup.visible = true;
+        return;
+      case BlockId.WoodSword:
+        this.woodSwordGroup.visible = true;
+        return;
+      case BlockId.StoneSword:
+        this.stoneSwordGroup.visible = true;
+        return;
+      case BlockId.IronSword:
+        this.ironSwordGroup.visible = true;
+        return;
+      case BlockId.DiamondSword:
+        this.diamondSwordGroup.visible = true;
+        return;
+      case BlockId.Bow:
+        this.bowGroup.visible = true;
+        return;
+    }
+
+    if (forcePick) {
       this.ironPickGroup.visible = true;
     } else if ((def?.isItem || def?.crossPlant) && this.itemTextures[this.currentItem]) {
       this.itemCardMesh.visible = true;
@@ -1196,9 +2217,8 @@ interface DroppedItemEntity {
 }
 
 /**
- * Physical spinning 3D dropped items spawned when mining blocks or defeating animals.
- * Items pop out with arc physics, settle on solid ground, bob gently, and magnetize
- * into the player when nearby for authentic Minecraft collection!
+ * Physical spinning 3D dropped items spawned when mining blocks or defeating mobs.
+ * Hardened with horizontal solid-wall collision so items never teleport onto roofs!
  */
 export class DroppedItemManager {
   public readonly group = new THREE.Group();
@@ -1269,29 +2289,25 @@ export class DroppedItemManager {
   public spawn(itemId: BlockId, x: number, y: number, z: number, count = 1) {
     if (itemId === BlockId.Air || count <= 0) return;
 
-    // Cap total active dropped entities
-    if (this.drops.length >= 64) {
+    if (this.drops.length >= 72) {
       const oldest = this.drops.shift();
       if (oldest) this.group.remove(oldest.mesh);
     }
 
     const def = BLOCKS[itemId];
-    let mesh: THREE.Mesh;
     const quadMat = (def?.isItem || def?.isTool || def?.crossPlant)
       ? this.getItemQuadMaterial(itemId)
       : null;
 
-    if (quadMat) {
-      mesh = new THREE.Mesh(this.quadGeo, quadMat);
-    } else {
-      mesh = new THREE.Mesh(this.getCubeGeometry(itemId), this.blockMat);
-    }
+    const mesh = quadMat
+      ? new THREE.Mesh(this.quadGeo, quadMat)
+      : new THREE.Mesh(this.getCubeGeometry(itemId), this.blockMat);
 
     mesh.position.set(x, y, z);
     this.group.add(mesh);
 
     const angle = Math.random() * Math.PI * 2;
-    const spd = 1.2 + Math.random() * 1.4;
+    const spd = 1.1 + Math.random() * 1.3;
     this.drops.push({
       itemId,
       count,
@@ -1300,7 +2316,7 @@ export class DroppedItemManager {
       y,
       z,
       vx: Math.cos(angle) * spd,
-      vy: 4.1 + Math.random() * 1.3,
+      vy: 4.1 + Math.random() * 1.2,
       vz: Math.sin(angle) * spd,
       age: 0,
       bobPhase: Math.random() * Math.PI * 2,
@@ -1326,38 +2342,49 @@ export class DroppedItemManager {
         continue;
       }
 
-      // Gravity & settle on solid ground
-      const floorY = world.findGroundBelow(d.x, d.y + 0.2, d.z) + 1.22;
-      d.vy -= 16 * dt;
-      d.x += d.vx * dt;
-      d.y += d.vy * dt;
-      d.z += d.vz * dt;
+      // Horizontal movement with solid-wall bounce (prevents clipping into walls & ceiling snaps)
+      const nextX = THREE.MathUtils.clamp(d.x + d.vx * dt, MIN_WORLD_X + 1, MAX_WORLD_X - 1);
+      if (!BLOCKS[world.getBlock(nextX, d.y, d.z)]?.solid) {
+        d.x = nextX;
+      } else {
+        d.vx = -d.vx * 0.4;
+      }
+      const nextZ = THREE.MathUtils.clamp(d.z + d.vz * dt, MIN_WORLD_Z + 1, MAX_WORLD_Z - 1);
+      if (!BLOCKS[world.getBlock(d.x, d.y, nextZ)]?.solid) {
+        d.z = nextZ;
+      } else {
+        d.vz = -d.vz * 0.4;
+      }
 
       const damp = Math.exp(-5.5 * dt);
       d.vx *= damp;
       d.vz *= damp;
 
+      // Vertical gravity & clean floor landing
+      const floorY = world.findGroundBelow(d.x, d.y - 0.1, d.z) + 1.22;
+      d.vy -= 16 * dt;
+      d.y += d.vy * dt;
       if (d.y <= floorY) {
         d.y = floorY;
         d.vy = 0;
       }
 
-      // After a brief visible pop delay (0.28s), magnetize smoothly toward the player
-      if (d.age > 0.28) {
+      // Magnetize smoothly into player after 0.25s visible pop
+      if (d.age > 0.25) {
         const dx = playerX - d.x;
         const dy = targetY - d.y;
         const dz = playerZ - d.z;
         const dist = Math.hypot(dx, dy, dz);
 
-        if (dist < 0.9) {
+        if (dist < 0.95) {
           this.group.remove(d.mesh);
           this.drops.splice(i, 1);
           onCollect(d.itemId, d.count);
           continue;
         }
 
-        if (dist < 2.95) {
-          const pull = (1 - dist / 2.95) * 14 + 5;
+        if (dist < 3.1) {
+          const pull = (1 - dist / 3.1) * 14 + 5.5;
           d.x += (dx / dist) * pull * dt;
           d.y += (dy / dist) * pull * dt;
           d.z += (dz / dist) * pull * dt;
@@ -1476,7 +2503,6 @@ export class BlockParticlePool {
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
   }
 
-  /** Soft rising smoke puff (negative gravity) for cottage chimney & TNT fuse */
   public spawnSmoke(x: number, y: number, z: number, hexColor = '#d4d8de') {
     const idx = this.cursor;
     this.cursor = (this.cursor + 1) % MAX_PARTICLES;
@@ -1599,9 +2625,6 @@ export class VoxelClouds {
   }
 }
 
-/**
- * Glowing golden fireflies floating gently over meadows during dusk & night.
- */
 export class MeadowFireflies {
   public readonly points: THREE.Points;
   private basePos: Float32Array;
@@ -1714,7 +2737,8 @@ export class PrimedTntManager {
       t.vy -= 18 * dt;
       t.y += t.vy * dt;
 
-      const floorY = world.findGroundBelow(t.x, t.y, t.z) + 1.5;
+      // Pass bottom of TNT cube (t.y - 0.45) so overhead ceilings never pull TNT upward
+      const floorY = world.findGroundBelow(t.x, t.y - 0.45, t.z) + 1.5;
       if (t.y < floorY) {
         t.y = floorY;
         t.vy = 0;

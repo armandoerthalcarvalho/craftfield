@@ -774,6 +774,246 @@ export function createVoxelTextures(maxAnisotropy: number): VoxelTextureBundle {
     }
   });
 
+  // [0,5] Torch (cross-plant glowing wooden torch)
+  drawTile(0, 5, 141, (px, rpx, epx) => {
+    ctx.clearRect(0 * TILE_SIZE, 5 * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+    for (let y = 7; y <= 15; y++) {
+      px(7, y, y % 2 === 0 ? '#785129' : '#63411f');
+      px(8, y, y % 2 === 0 ? '#5c3c1c' : '#734d26');
+      rpx(7, y, 225);
+      rpx(8, y, 225);
+    }
+    // Coal ember head & flame
+    px(7, 6, '#3b2c22');
+    px(8, 6, '#2b2019');
+    px(7, 5, '#ff8c1a');
+    px(8, 5, '#ffaa22');
+    px(7, 4, '#ffe666');
+    px(8, 4, '#ffd23f');
+    px(7, 3, '#fff9cc');
+    epx(7, 5, '#ff8c1a');
+    epx(8, 5, '#ffaa22');
+    epx(7, 4, '#ffe666');
+    epx(8, 4, '#ffd23f');
+    epx(7, 3, '#fff9cc');
+  });
+
+  // [1,5] Stone Furnace Front (lit hearth)
+  drawTile(1, 5, 142, (px, rpx, epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const frame = x === 0 || x === 15 || y === 0 || y === 15 || y === 7;
+        px(x, y, frame ? '#52575e' : shade('#7b8088', (rand() - 0.5) * 18));
+        rpx(x, y, 210);
+      }
+    }
+    // Upper cooking grate
+    for (let y = 2; y <= 5; y++) {
+      for (let x = 3; x <= 12; x++) {
+        px(x, y, y === 2 || x === 3 || x === 12 ? '#2c2f33' : '#1b1d20');
+      }
+    }
+    // Lower glowing fire pit
+    for (let y = 9; y <= 13; y++) {
+      for (let x = 3; x <= 12; x++) {
+        const hot = y >= 11 && x >= 5 && x <= 10;
+        const c = hot ? (y === 12 ? '#fff08a' : '#ff9922') : y === 10 ? '#d94c1a' : '#261a14';
+        px(x, y, c);
+        if (y >= 10) epx(x, y, c);
+      }
+    }
+  });
+
+  // [2,5] Stone Furnace Top/Side
+  drawTile(2, 5, 143, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const border = x === 0 || x === 15 || y === 0 || y === 15;
+        px(x, y, border ? '#595e66' : shade('#858b94', (rand() - 0.5) * 16));
+        rpx(x, y, 200);
+      }
+    }
+  });
+
+  // [3,5] Block of Iron
+  drawTile(3, 5, 144, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const outer = x === 0 || y === 0;
+        const inner = x === 15 || y === 15;
+        const sheen = (x + y) === 10 || (x + y) === 11 ? 18 : 0;
+        px(x, y, outer ? '#f1f5f9' : inner ? '#8c96a3' : shade('#cfd8e0', sheen + (rand() - 0.5) * 8));
+        rpx(x, y, 72);
+      }
+    }
+  });
+
+  // [4,5] Block of Gold
+  drawTile(4, 5, 145, (px, rpx, epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const outer = x === 0 || y === 0;
+        const inner = x === 15 || y === 15;
+        const sheen = x === y || x + y === 15 ? 16 : 0;
+        px(x, y, outer ? '#fff5a6' : inner ? '#b88214' : shade('#f2c438', sheen + (rand() - 0.5) * 10));
+        rpx(x, y, 52);
+        if (sheen > 0) epx(x, y, '#3d2c05');
+      }
+    }
+  });
+
+  // [5,5] Diamond Block
+  drawTile(5, 5, 146, (px, rpx, epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const outer = x === 0 || y === 0;
+        const inner = x === 15 || y === 15;
+        const glint = (x >= 3 && x <= 5 && y >= 3 && y <= 5) || (x === 11 && y === 11);
+        px(x, y, outer ? '#b8fffb' : inner ? '#1b8f8a' : glint ? '#c7fffc' : shade('#42dfd5', (rand() - 0.5) * 14));
+        rpx(x, y, 34);
+        if (glint) epx(x, y, '#298f8a');
+      }
+    }
+  });
+
+  // [6,5] Hay Bale Side
+  drawTile(6, 5, 147, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      const band = y === 4 || y === 11;
+      for (let x = 0; x < 16; x++) {
+        if (band) {
+          px(x, y, x % 3 === 0 ? '#8c2822' : '#b8372e');
+          rpx(x, y, 220);
+        } else {
+          const stalk = x % 2 === 0 ? 10 : -8;
+          px(x, y, shade('#d4ae3b', stalk + (rand() - 0.5) * 16));
+          rpx(x, y, 232);
+        }
+      }
+    }
+  });
+
+  // [7,5] Hay Bale Top
+  drawTile(7, 5, 148, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const weave = (x + y * 2) % 3 === 0 ? 12 : -10;
+        px(x, y, shade('#cfa736', weave + (rand() - 0.5) * 16));
+        rpx(x, y, 232);
+      }
+    }
+  });
+
+  // [0,6] Pumpkin Side
+  drawTile(0, 6, 149, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const rib = x % 4 === 0 ? -24 : x % 4 === 2 ? 14 : 0;
+        px(x, y, shade('#de761c', rib + (rand() - 0.5) * 12));
+        rpx(x, y, 200);
+      }
+    }
+  });
+
+  // [1,6] Pumpkin Top
+  drawTile(1, 6, 150, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const stem = x >= 6 && x <= 9 && y >= 6 && y <= 9;
+        if (stem) {
+          px(x, y, '#4a6b29');
+          rpx(x, y, 230);
+        } else {
+          const seam = x === 7 || x === 8 || y === 7 || y === 8 ? -16 : 0;
+          px(x, y, shade('#d46f19', seam + (rand() - 0.5) * 12));
+          rpx(x, y, 200);
+        }
+      }
+    }
+  });
+
+  // [2,6] Jack o'Lantern Front
+  drawTile(2, 6, 151, (px, rpx, epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const rib = x % 4 === 0 ? -24 : x % 4 === 2 ? 12 : 0;
+        px(x, y, shade('#de761c', rib + (rand() - 0.5) * 12));
+        rpx(x, y, 200);
+      }
+    }
+    const carved: [number, number][] = [
+      // Eyes
+      [3, 5], [4, 5], [5, 5], [4, 4],
+      [10, 5], [11, 5], [12, 5], [11, 4],
+      // Nose
+      [7, 7], [8, 7], [7, 8], [8, 8],
+      // Jagged Grin
+      [3, 10], [4, 11], [5, 11], [6, 10], [7, 11], [8, 11], [9, 10], [10, 11], [11, 11], [12, 10],
+      [4, 12], [5, 12], [7, 12], [8, 12], [10, 12], [11, 12],
+    ];
+    for (const [cx, cy] of carved) {
+      px(cx, cy, cy % 2 === 0 ? '#fff28a' : '#ffbe33');
+      epx(cx, cy, '#ffcf4d');
+    }
+  });
+
+  // [3,6] Obsidian
+  drawTile(3, 6, 152, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const r = rand();
+        px(x, y, r > 0.84 ? '#4a3269' : r > 0.65 ? '#2d1e42' : r < 0.25 ? '#100c18' : '#1b1429');
+        rpx(x, y, 125);
+      }
+    }
+  });
+
+  // [4,6] White Wool
+  paintWool(4, 6, 153, '#ebe8e0');
+
+  // [5,6] Birch Planks
+  drawTile(5, 6, 154, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      const plankRow = Math.floor(y / 4);
+      const isHorizSeam = y % 4 === 0;
+      const vertSeamX = (plankRow * 5 + 4) % 16;
+      for (let x = 0; x < 16; x++) {
+        if (isHorizSeam || x === vertSeamX) {
+          px(x, y, '#a89a70');
+          rpx(x, y, 235);
+        } else {
+          const grain = (y % 4 === 1 ? 8 : y % 4 === 3 ? -6 : 0) + (rand() - 0.5) * 10;
+          px(x, y, shade('#dfd3a6', grain));
+          rpx(x, y, 188);
+        }
+      }
+    }
+  });
+
+  // [6,6] Smooth Stone
+  drawTile(6, 6, 155, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const edge = x === 0 || y === 0 ? 12 : x === 15 || y === 15 ? -16 : 0;
+        px(x, y, shade('#989ea6', edge + (rand() - 0.5) * 8));
+        rpx(x, y, 170);
+      }
+    }
+  });
+
+  // [7,6] Chiseled Stone
+  drawTile(7, 6, 156, (px, rpx, _epx, rand) => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const ring1 = x === 0 || x === 15 || y === 0 || y === 15;
+        const ring2 = (x === 3 || x === 12) && y >= 3 && y <= 12 || (y === 3 || y === 12) && x >= 3 && x <= 12;
+        const ring3 = (x === 6 || x === 9) && y >= 6 && y <= 9 || (y === 6 || y === 9) && x >= 6 && x <= 9;
+        px(x, y, ring1 || ring2 || ring3 ? '#4c5159' : shade('#868c94', (rand() - 0.5) * 12));
+        rpx(x, y, 195);
+      }
+    }
+  });
+
   // Configure textures
   const albedoAtlas = new THREE.CanvasTexture(albedoCanvas);
   albedoAtlas.colorSpace = THREE.SRGBColorSpace;
@@ -1018,6 +1258,244 @@ export function createVoxelTextures(maxAnisotropy: number): VoxelTextureBundle {
       cell(3, 11, '#e8dfc8');
       cell(2, 11, '#d6cab0');
       cell(3, 12, '#d6cab0');
+      return true;
+    }
+
+    if (kind === BlockId.StonePickaxe) {
+      drawHandle(10);
+      const head: [number, number, string][] = [
+        [6, 2, '#cbd5e1'], [7, 2, '#cbd5e1'], [8, 2, '#94a3b8'], [9, 2, '#94a3b8'], [10, 2, '#64748b'], [11, 2, '#475569'],
+        [5, 3, '#94a3b8'], [10, 3, '#cbd5e1'], [11, 3, '#94a3b8'], [12, 3, '#64748b'],
+        [11, 4, '#94a3b8'], [12, 4, '#cbd5e1'], [13, 4, '#475569'],
+        [12, 5, '#94a3b8'], [13, 5, '#64748b'],
+        [13, 6, '#64748b'], [13, 7, '#475569'], [13, 8, '#475569'],
+      ];
+      for (const [x, y, c] of head) cell(x, y, c);
+      return true;
+    }
+
+    if (kind === BlockId.DiamondAxe) {
+      drawHandle(10);
+      const blade: [number, number, string][] = [
+        [8, 2, '#b0fff8'], [9, 2, '#48e6db'], [10, 2, '#3ee2d7'], [11, 2, '#1f9e98'],
+        [7, 3, '#b0fff8'], [8, 3, '#c7fffc'], [9, 3, '#48e6db'], [10, 3, '#3ee2d7'], [11, 3, '#1f9e98'],
+        [8, 4, '#48e6db'], [9, 4, '#3ee2d7'], [10, 4, '#1f9e98'], [11, 4, '#1f9e98'],
+        [10, 5, '#3ee2d7'], [11, 5, '#1f9e98'], [12, 5, '#136e6a'],
+        [11, 6, '#1f9e98'],
+      ];
+      for (const [x, y, c] of blade) cell(x, y, c);
+      return true;
+    }
+
+    if (kind === BlockId.WoodSword || kind === BlockId.StoneSword || kind === BlockId.DiamondSword) {
+      const main =
+        kind === BlockId.DiamondSword ? '#3ee2d7' : kind === BlockId.StoneSword ? '#94a3b8' : '#c4985a';
+      const hi =
+        kind === BlockId.DiamondSword ? '#c7fffc' : kind === BlockId.StoneSword ? '#cbd5e1' : '#e3bc82';
+      const dark =
+        kind === BlockId.DiamondSword ? '#1b8f8a' : kind === BlockId.StoneSword ? '#475569' : '#7c552e';
+      cell(2, 13, '#475569');
+      cell(3, 12, '#784e2b');
+      cell(4, 11, '#5e3b1f');
+      cell(3, 9, dark);
+      cell(4, 10, main);
+      cell(5, 10, main);
+      cell(5, 11, dark);
+      cell(6, 12, dark);
+      for (let i = 0; i < 8; i++) {
+        const bx = 6 + i;
+        const by = 9 - i;
+        cell(bx, by, main);
+        if (bx - 1 >= 5 && by >= 1) cell(bx - 1, by, hi);
+        if (by + 1 <= 10 && bx <= 13) cell(bx, by + 1, dark);
+      }
+      cell(13, 1, hi);
+      cell(14, 1, main);
+      cell(14, 2, dark);
+      return true;
+    }
+
+    if (kind === BlockId.Bow) {
+      // Curved wooden stave
+      const stave: [number, number][] = [
+        [4, 2], [5, 2], [6, 3], [7, 3], [8, 4], [9, 5], [10, 6], [11, 7],
+        [11, 8], [12, 9], [12, 10], [11, 11], [11, 12],
+      ];
+      for (const [x, y] of stave) cell(x, y, (x + y) % 2 === 0 ? '#8c5e32' : '#6e4621');
+      // Bowstring
+      for (let i = 0; i <= 9; i++) {
+        cell(3 + Math.round(i * 0.78), 3 + i, '#e2e8f0');
+      }
+      // Nocked arrow glint
+      cell(6, 7, '#a87a4a');
+      cell(7, 6, '#a87a4a');
+      cell(8, 5, '#e2e8f0');
+      return true;
+    }
+
+    if (kind === BlockId.RoastBeef) {
+      for (let y = 4; y <= 11; y++) {
+        for (let x = 3; x <= 12; x++) {
+          const d = Math.hypot((x - 7.5) * 0.85, (y - 7.8) * 1.1);
+          if (d > 4.4) continue;
+          const rim = d > 3.4;
+          const grill = (x - y) % 3 === 0 && !rim;
+          cell(x, y, rim ? '#4a1d12' : grill ? '#b85337' : '#85311c');
+        }
+      }
+      cell(9, 6, '#e6b89c');
+      cell(10, 7, '#d49a79');
+      return true;
+    }
+
+    if (kind === BlockId.GoldenApple) {
+      cell(8, 2, '#5c3b1e');
+      cell(8, 3, '#6e4926');
+      cell(9, 3, '#52a336');
+      cell(10, 2, '#6bc248');
+      for (let y = 4; y <= 12; y++) {
+        for (let x = 4; x <= 11; x++) {
+          const corner = (x === 4 || x === 11) && (y === 4 || y === 12);
+          if (corner || (y === 4 && (x === 7 || x === 8))) continue;
+          const isHighlight = (x === 5 || x === 6) && (y === 6 || y === 7);
+          const isDark = x >= 10 || y >= 11;
+          cell(x, y, isHighlight ? '#fff9c4' : isDark ? '#b88214' : '#f5c736');
+        }
+      }
+      return true;
+    }
+
+    if (kind === BlockId.HeartyStew) {
+      // Wooden bowl
+      for (let x = 3; x <= 12; x++) cell(x, 8, '#7c5329');
+      for (let x = 4; x <= 11; x++) cell(x, 9, '#694420');
+      for (let x = 5; x <= 10; x++) cell(x, 10, '#543518');
+      for (let x = 6; x <= 9; x++) cell(x, 11, '#422912');
+      // Rich red-orange broth + chunks
+      for (let x = 4; x <= 11; x++) {
+        cell(x, 7, x % 3 === 0 ? '#f0a648' : x % 2 === 0 ? '#c94c24' : '#a83619');
+      }
+      cell(6, 6, '#e07a38');
+      cell(9, 6, '#7ac943');
+      // Steam wisps
+      cell(6, 4, '#e2e8f0');
+      cell(9, 3, '#e2e8f0');
+      return true;
+    }
+
+    if (kind === BlockId.Cookie) {
+      for (let y = 4; y <= 11; y++) {
+        for (let x = 4; x <= 11; x++) {
+          const d = Math.hypot(x - 7.5, y - 7.5);
+          if (d > 4.2) continue;
+          const rim = d > 3.2;
+          const chip = (x === 6 && y === 6) || (x === 9 && y === 6) || (x === 7 && y === 9) || (x === 10 && y === 9);
+          cell(x, y, chip ? '#422512' : rim ? '#9e6224' : '#d69645');
+        }
+      }
+      return true;
+    }
+
+    if (kind === BlockId.PumpkinPie) {
+      for (let y = 5; y <= 11; y++) {
+        for (let x = 3; x <= 12; x++) {
+          const d = Math.hypot((x - 7.5) * 0.82, (y - 8) * 1.25);
+          if (d > 4.2) continue;
+          const crust = d > 3.1;
+          cell(x, y, crust ? '#d9a459' : y < 8 ? '#e88224' : '#c96214');
+        }
+      }
+      cell(7, 7, '#fff7e6');
+      cell(8, 7, '#f2e6cf');
+      return true;
+    }
+
+    if (kind === BlockId.RottenFlesh) {
+      for (let y = 4; y <= 11; y++) {
+        for (let x = 4; x <= 11; x++) {
+          if (Math.hypot(x - 7.5, y - 7.5) > 4.3) continue;
+          const rot = (x + y * 2) % 4 === 0;
+          cell(x, y, rot ? '#4d7033' : x > 8 ? '#693c23' : '#8c5332');
+        }
+      }
+      return true;
+    }
+
+    if (kind === BlockId.Stick) {
+      for (let i = 3; i <= 12; i++) {
+        cell(i, 15 - i, i % 2 === 0 ? '#9c6c3b' : '#6e4925');
+      }
+      return true;
+    }
+
+    if (kind === BlockId.Gunpowder) {
+      const pts: [number, number, string][] = [
+        [6, 6, '#8a9199'], [7, 6, '#5c6269'], [8, 6, '#40444a'], [9, 6, '#757b82'],
+        [5, 7, '#5c6269'], [6, 7, '#34383d'], [7, 7, '#8a9199'], [8, 7, '#5c6269'], [9, 7, '#34383d'], [10, 7, '#6d737a'],
+        [4, 8, '#40444a'], [5, 8, '#757b82'], [6, 8, '#5c6269'], [7, 8, '#34383d'], [8, 8, '#8a9199'], [9, 8, '#5c6269'], [10, 8, '#40444a'], [11, 8, '#5c6269'],
+        [5, 9, '#34383d'], [6, 9, '#40444a'], [7, 9, '#5c6269'], [8, 9, '#34383d'], [9, 9, '#40444a'], [10, 9, '#34383d'],
+      ];
+      for (const [x, y, c] of pts) cell(x, y, c);
+      return true;
+    }
+
+    if (kind === BlockId.Bone) {
+      for (let i = 4; i <= 11; i++) {
+        cell(i, 15 - i, '#ebe7da');
+        cell(i, 14 - i, '#d4cfc0');
+      }
+      cell(3, 11, '#f7f4eb');
+      cell(4, 12, '#f7f4eb');
+      cell(11, 3, '#f7f4eb');
+      cell(12, 4, '#f7f4eb');
+      return true;
+    }
+
+    if (kind === BlockId.BoneMeal) {
+      const pile: [number, number][] = [
+        [6, 6], [7, 6], [8, 6], [9, 6],
+        [5, 7], [6, 7], [7, 7], [8, 7], [9, 7], [10, 7],
+        [4, 8], [5, 8], [6, 8], [7, 8], [8, 8], [9, 8], [10, 8], [11, 8],
+        [5, 9], [6, 9], [7, 9], [8, 9], [9, 9], [10, 9],
+      ];
+      for (const [x, y] of pile) cell(x, y, (x + y) % 3 === 0 ? '#ffffff' : '#e6e2d5');
+      return true;
+    }
+
+    if (kind === BlockId.SpiderString) {
+      const coil: [number, number][] = [
+        [5, 4], [6, 4], [7, 4], [8, 4], [9, 5], [10, 6], [10, 7], [9, 8],
+        [8, 9], [7, 9], [6, 8], [5, 7], [5, 6], [6, 10], [7, 11], [9, 11], [10, 10],
+      ];
+      for (const [x, y] of coil) cell(x, y, (x + y) % 2 === 0 ? '#f8fafc' : '#cbd5e1');
+      return true;
+    }
+
+    if (kind === BlockId.Arrow) {
+      for (let i = 3; i <= 11; i++) {
+        cell(i, 15 - i, '#8c6137');
+      }
+      // Iron tip
+      cell(12, 3, '#e2e8f0');
+      cell(13, 2, '#f8fafc');
+      cell(11, 2, '#94a3b8');
+      cell(13, 4, '#94a3b8');
+      // White feather fletching
+      cell(2, 12, '#f8fafc');
+      cell(3, 13, '#e2e8f0');
+      cell(4, 13, '#cbd5e1');
+      cell(2, 11, '#e2e8f0');
+      return true;
+    }
+
+    if (kind === BlockId.Leather) {
+      for (let y = 4; y <= 11; y++) {
+        for (let x = 4; x <= 11; x++) {
+          if ((x === 4 || x === 11) && (y === 4 || y === 11)) continue;
+          const border = x === 4 || x === 11 || y === 4 || y === 11;
+          cell(x, y, border ? '#5c3116' : (x + y) % 3 === 0 ? '#a85f2e' : '#8a4920');
+        }
+      }
       return true;
     }
 

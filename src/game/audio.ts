@@ -1,9 +1,20 @@
 import { SoundGroup } from './blocks';
 
+export type AudioMobKind =
+  | 'sheep'
+  | 'pig'
+  | 'chicken'
+  | 'cow'
+  | 'wolf'
+  | 'zombie'
+  | 'skeleton'
+  | 'creeper'
+  | 'spider';
+
 /**
  * 100% procedural Web Audio API sound synthesizer for Craftfield:
  * footsteps per material, mining ticks, shatters, placements, TNT fuse & blast,
- * XP chimes, crafting, water splashes, and animal voices.
+ * XP chimes, crafting, water splashes, bow shots, monster cries, and eating.
  */
 export class VoxelAudio {
   private ctx: AudioContext | null = null;
@@ -47,11 +58,12 @@ export class VoxelAudio {
     duration: number,
     gainVal: number,
     filterType: BiquadFilterType = 'bandpass',
+    delay = 0,
   ) {
     const ctx = this.ensureContext();
     if (!ctx || !this.noiseBuffer) return;
 
-    const now = ctx.currentTime;
+    const now = ctx.currentTime + delay;
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
 
@@ -210,6 +222,11 @@ export class VoxelAudio {
     this.playTone(640, 320, 0.18, 0.06, 'sawtooth');
   }
 
+  public playCreeperHiss() {
+    this.playFilteredNoise(3400, 1.2, 0.55, 0.18, 'highpass');
+    this.playTone(720, 980, 0.45, 0.07, 'sawtooth');
+  }
+
   public playExplosion() {
     this.playFilteredNoise(180, 0.65, 0.65, 0.34, 'lowpass');
     this.playFilteredNoise(920, 0.9, 0.42, 0.22, 'bandpass');
@@ -217,13 +234,45 @@ export class VoxelAudio {
     this.playTone(85, 22, 0.6, 0.26, 'sine');
   }
 
-  public playAnimalVoice(kind: 'sheep' | 'pig' | 'chicken') {
+  public playBowShoot() {
+    this.playTone(460, 140, 0.12, 0.13, 'triangle');
+    this.playFilteredNoise(2200, 1.4, 0.09, 0.09, 'highpass');
+  }
+
+  public playArrowHit() {
+    this.playTone(620, 190, 0.08, 0.12, 'triangle');
+    this.playFilteredNoise(1800, 1.6, 0.06, 0.09, 'bandpass');
+  }
+
+  public playBoneMeal() {
+    this.playTone(540, 880, 0.1, 0.08, 'sine', 0);
+    this.playTone(720, 1180, 0.12, 0.08, 'sine', 0.06);
+  }
+
+  public playAnimalVoice(kind: AudioMobKind) {
     if (kind === 'sheep') {
       this.playTone(320, 275, 0.28, 0.08, 'sawtooth', 0);
       this.playTone(295, 250, 0.16, 0.06, 'triangle', 0.12);
     } else if (kind === 'pig') {
       this.playTone(220, 310, 0.11, 0.085, 'sawtooth', 0);
       this.playTone(240, 180, 0.1, 0.07, 'triangle', 0.12);
+    } else if (kind === 'cow') {
+      this.playTone(165, 118, 0.38, 0.11, 'sawtooth', 0);
+      this.playTone(135, 105, 0.28, 0.07, 'triangle', 0.1);
+    } else if (kind === 'wolf') {
+      this.playTone(360, 220, 0.12, 0.1, 'sawtooth', 0);
+      this.playTone(420, 260, 0.1, 0.09, 'triangle', 0.14);
+    } else if (kind === 'zombie') {
+      this.playTone(150, 88, 0.34, 0.13, 'sawtooth', 0);
+      this.playTone(115, 76, 0.24, 0.09, 'square', 0.1);
+    } else if (kind === 'skeleton') {
+      this.playFilteredNoise(2400, 3.2, 0.07, 0.12, 'bandpass', 0);
+      this.playTone(780, 520, 0.06, 0.08, 'triangle', 0.06);
+    } else if (kind === 'spider') {
+      this.playFilteredNoise(3200, 2.2, 0.14, 0.11, 'bandpass', 0);
+      this.playTone(620, 420, 0.08, 0.07, 'sawtooth', 0.04);
+    } else if (kind === 'creeper') {
+      this.playCreeperHiss();
     } else {
       this.playTone(880, 620, 0.07, 0.07, 'triangle', 0);
       this.playTone(760, 940, 0.08, 0.065, 'triangle', 0.08);
@@ -241,17 +290,14 @@ export class VoxelAudio {
     this.playTone(pitch * 1.35, pitch * 2.1, 0.06, 0.05, 'triangle', 0.025);
   }
 
+  /** Sample-accurate Web Audio crunch sequence (zero dangling setTimeout timers) */
   public playEat() {
-    this.playFilteredNoise(1100, 1.1, 0.085, 0.15, 'bandpass');
+    this.playFilteredNoise(1100, 1.1, 0.085, 0.15, 'bandpass', 0);
     this.playTone(230, 110, 0.06, 0.08, 'triangle', 0);
-    setTimeout(() => {
-      this.playFilteredNoise(1350, 1.2, 0.08, 0.14, 'bandpass');
-      this.playTone(260, 130, 0.055, 0.075, 'triangle', 0);
-    }, 95);
-    setTimeout(() => {
-      this.playFilteredNoise(960, 1.0, 0.09, 0.12, 'bandpass');
-      this.playTone(185, 290, 0.07, 0.07, 'sine', 0);
-    }, 190);
+    this.playFilteredNoise(1350, 1.2, 0.08, 0.14, 'bandpass', 0.095);
+    this.playTone(260, 130, 0.055, 0.075, 'triangle', 0.095);
+    this.playFilteredNoise(960, 1.0, 0.09, 0.12, 'bandpass', 0.19);
+    this.playTone(185, 290, 0.07, 0.07, 'sine', 0.19);
   }
 
   public playTill() {
@@ -264,13 +310,26 @@ export class VoxelAudio {
     this.playTone(340, 480, 0.07, 0.07, 'sine', 0);
   }
 
-  public playMobHit(kind: 'sheep' | 'pig' | 'chicken') {
+  public playMobHit(kind: AudioMobKind) {
     this.playFilteredNoise(920, 1.1, 0.09, 0.17, 'bandpass');
     this.playTone(240, 88, 0.11, 0.16, 'triangle', 0);
     if (kind === 'sheep') {
       this.playTone(370, 265, 0.22, 0.1, 'sawtooth', 0.04);
     } else if (kind === 'pig') {
       this.playTone(340, 195, 0.16, 0.11, 'sawtooth', 0.03);
+    } else if (kind === 'cow') {
+      this.playTone(180, 110, 0.24, 0.11, 'sawtooth', 0.04);
+    } else if (kind === 'wolf') {
+      this.playTone(460, 220, 0.16, 0.11, 'sawtooth', 0.03);
+    } else if (kind === 'zombie') {
+      this.playTone(145, 72, 0.22, 0.13, 'sawtooth', 0.03);
+    } else if (kind === 'skeleton') {
+      this.playFilteredNoise(2600, 2.8, 0.09, 0.14, 'bandpass', 0.02);
+      this.playTone(900, 480, 0.07, 0.09, 'triangle', 0.03);
+    } else if (kind === 'creeper') {
+      this.playFilteredNoise(2200, 1.4, 0.14, 0.12, 'highpass', 0.03);
+    } else if (kind === 'spider') {
+      this.playFilteredNoise(3100, 2.0, 0.12, 0.12, 'bandpass', 0.03);
     } else {
       this.playTone(1050, 680, 0.12, 0.1, 'triangle', 0.03);
     }

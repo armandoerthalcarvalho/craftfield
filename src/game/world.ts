@@ -215,11 +215,11 @@ export class VoxelWorld {
     return WATER_LEVEL;
   }
 
-  /** Finds the highest solid block at or below `startY` so mobs inside barns never teleport onto roofs */
+  /** Finds the highest solid block at or below `startY` so mobs & TNT never teleport onto overhead roofs */
   public findGroundBelow(x: number, startY: number, z: number): number {
     const ix = Math.floor(x);
     const iz = Math.floor(z);
-    const maxCheck = Math.min(WORLD_HEIGHT - 1, Math.floor(startY) + 1);
+    const maxCheck = Math.min(WORLD_HEIGHT - 1, Math.floor(startY + 0.05));
     for (let y = maxCheck; y >= 0; y--) {
       const b = this.getBlock(ix, y, iz);
       if (BLOCKS[b]?.solid) return y;
@@ -245,6 +245,7 @@ export class VoxelWorld {
       const b = this.getBlock(x, y, z);
       if (b === BlockId.Wheat2) return '#e0b83c';
       if (b === BlockId.Wheat1) return '#92b83e';
+      if (b === BlockId.Torch) return '#ffca47';
       if (b === BlockId.Air || BLOCKS[b]?.crossPlant) continue;
       if (b === BlockId.Water) return '#2f72b5';
       if (b === BlockId.Grass) return '#5ca140';
@@ -253,8 +254,20 @@ export class VoxelWorld {
       if (b === BlockId.Sand || b === BlockId.Sandstone) return '#dfd09a';
       if (b === BlockId.Snow) return '#e5eff5';
       if (b === BlockId.Brick) return '#a84e3c';
-      if (b === BlockId.OakPlanks || b === BlockId.OakLog) return '#a67b46';
-      if (b === BlockId.Stone || b === BlockId.Cobblestone || b === BlockId.StoneBricks) return '#7c828a';
+      if (b === BlockId.Pumpkin || b === BlockId.JackOLantern) return '#de781f';
+      if (b === BlockId.HayBale) return '#d4ae3b';
+      if (b === BlockId.Obsidian) return '#241836';
+      if (b === BlockId.OakPlanks || b === BlockId.OakLog || b === BlockId.BirchPlanks) return '#a67b46';
+      if (
+        b === BlockId.Stone ||
+        b === BlockId.Cobblestone ||
+        b === BlockId.StoneBricks ||
+        b === BlockId.SmoothStone ||
+        b === BlockId.ChiseledStone ||
+        b === BlockId.Furnace
+      ) {
+        return '#7c828a';
+      }
       if (b === BlockId.Lantern) return '#f7c354';
       return BLOCKS[b]?.particleColor ?? '#66707a';
     }
@@ -420,21 +433,23 @@ export class VoxelWorld {
       }
     }
 
-    // Pass 3: Scatter meadow tall grass, red poppies, and golden dandelions
+    // Pass 3: Scatter meadow tall grass, red poppies, golden dandelions, and wild pumpkins
     for (let wx = MIN_WORLD_X + 2; wx <= MAX_WORLD_X - 2; wx++) {
       for (let wz = MIN_WORLD_Z + 2; wz <= MAX_WORLD_Z - 2; wz++) {
         if (this.preset === 'valley' && Math.hypot(wx - 4, wz - 2) < 9) continue;
         const hVal = this.noise.hash2D(wx * 13 + 7, wz * 17 - 3);
-        if (hVal > 0.14) continue;
+        if (hVal > 0.145) continue;
         const gy = this.getSurfaceHeight(wx, wz);
         if (this.getBlock(wx, gy, wz) === BlockId.Grass && this.getBlock(wx, gy + 1, wz) === BlockId.Air) {
           const flowerRoll = this.noise.hash2D(wx * 29, wz * 31);
           const plant =
-            flowerRoll < 0.16
-              ? BlockId.Poppy
-              : flowerRoll < 0.34
-                ? BlockId.Dandelion
-                : BlockId.TallGrass;
+            flowerRoll < 0.03
+              ? BlockId.Pumpkin
+              : flowerRoll < 0.18
+                ? BlockId.Poppy
+                : flowerRoll < 0.35
+                  ? BlockId.Dandelion
+                  : BlockId.TallGrass;
           this.setBlockRaw(wx, gy + 1, wz, plant);
         }
       }
@@ -562,16 +577,18 @@ export class VoxelWorld {
     }
     this.chimneyTop = [1.5, baseY + 9.1, 0.5];
 
-    // Interior furnishings: Crafting Table, Bookshelf, Warm Lantern
+    // Interior furnishings: Crafting Table, Stone Furnace, Bookshelf, Warm Lantern
     this.setBlockRaw(2, baseY + 1, 0, BlockId.CraftingTable);
-    this.setBlockRaw(3, baseY + 1, 0, BlockId.Bookshelf);
+    this.setBlockRaw(3, baseY + 1, 0, BlockId.Furnace);
     this.setBlockRaw(4, baseY + 1, 0, BlockId.Bookshelf);
+    this.setBlockRaw(5, baseY + 1, 0, BlockId.Bookshelf);
     this.setBlockRaw(6, baseY + 1, 0, BlockId.Lantern);
-    // Porch lanterns + flower planters
+    // Porch lanterns, torches + flower planters
     this.setBlockRaw(3, baseY + 2, 5, BlockId.Lantern);
     this.setBlockRaw(5, baseY + 2, 5, BlockId.Lantern);
     this.setBlockRaw(2, baseY + 1, 5, BlockId.Poppy);
     this.setBlockRaw(6, baseY + 1, 5, BlockId.Dandelion);
+    this.setBlockRaw(11, baseY + 1, 5, BlockId.Pumpkin);
 
     // Cobblestone & mossy garden path
     for (let z = 5; z <= 11; z++) {

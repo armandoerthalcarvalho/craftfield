@@ -37,6 +37,7 @@ const INITIAL_HUD: HudSnapshot = {
   inventory: {},
   targetBlockName: null,
   targetMobName: null,
+  targetMobHostile: false,
   targetMobHp: 0,
   targetMobMaxHp: 0,
   targetIsTnt: false,
@@ -46,6 +47,7 @@ const INITIAL_HUD: HudSnapshot = {
   blocksMined: 0,
   seed: 482913,
   toastText: null,
+  deathCause: null,
   webglLost: false,
 };
 

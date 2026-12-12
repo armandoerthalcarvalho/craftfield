@@ -22,7 +22,7 @@ export interface SavedWorldState {
   edits: Record<string, number>;
 }
 
-const STORAGE_KEY = 'craftfield_world_v3';
+const STORAGE_KEY = 'craftfield_world_v4';
 
 export function createStarterInventory(): Record<number, number> {
   return {
@@ -31,10 +31,14 @@ export function createStarterInventory(): Record<number, number> {
     [BlockId.IronHoe]: 1,
     [BlockId.WoodAxe]: 1,
     [BlockId.IronShovel]: 1,
+    [BlockId.Bow]: 1,
+    [BlockId.Arrow]: 16,
+    [BlockId.Stick]: 8,
     [BlockId.WheatSeeds]: 12,
     [BlockId.OakSapling]: 6,
     [BlockId.Bread]: 4,
     [BlockId.Apple]: 4,
+    [BlockId.Torch]: 12,
     [BlockId.Grass]: 24,
     [BlockId.Dirt]: 32,
     [BlockId.Cobblestone]: 32,
@@ -43,8 +47,10 @@ export function createStarterInventory(): Record<number, number> {
     [BlockId.OakLog]: 16,
     [BlockId.Brick]: 16,
     [BlockId.Glass]: 16,
-    [BlockId.Lantern]: 10,
+    [BlockId.Lantern]: 6,
     [BlockId.Sand]: 24,
+    [BlockId.CoalOre]: 8,
+    [BlockId.IronOre]: 6,
     [BlockId.TNT]: 4,
     [BlockId.CraftingTable]: 2,
   };
@@ -55,7 +61,7 @@ export function loadSavedWorld(): SavedWorldState | null {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SavedWorldState;
-    if (!parsed || parsed.version !== 3 || typeof parsed.seed !== 'number') return null;
+    if (!parsed || parsed.version !== 4 || typeof parsed.seed !== 'number') return null;
     return parsed;
   } catch {
     return null;
@@ -92,7 +98,7 @@ export function createFreshWorldState(
   preset: WorldPreset = 'valley',
 ): SavedWorldState {
   return {
-    version: 3,
+    version: 4,
     seed,
     preset,
     mode,

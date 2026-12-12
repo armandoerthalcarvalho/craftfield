@@ -46,6 +46,12 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           {isGameOver ? 'You Died!' : 'Game Menu'}
         </h2>
 
+        {isGameOver && hud.deathCause && (
+          <p className="text-xs font-bold text-[#ffcccc] mc-shadow-sm -mt-1">
+            {hud.deathCause}
+          </p>
+        )}
+
         <p className="text-[11px] text-[#e0e0e0] mc-shadow-sm font-mono-nums -mt-1 mb-1">
           Seed {hud.seed} · Mined {hud.blocksMined} · Placed {hud.blocksPlaced} · Lv {hud.level}
         </p>
@@ -164,7 +170,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           <div className="mt-2 text-[10px] text-[#cccccc] mc-shadow-sm text-center leading-relaxed">
             WASD Move · Shift Sprint · C Sneak · Space Jump
             <br />
-            Left Mine/Hit Animal · Right/F Till/Plant/Eat/Place · E Craft
+            Left Mine/Attack · Right/F Eat/Shoot/Plant/Place · Right/X Ignite TNT (F Safe) · E Craft
           </div>
         )}
       </div>

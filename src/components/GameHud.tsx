@@ -139,15 +139,24 @@ export const GameHud: React.FC<GameHudProps> = ({
     );
   }
 
-  // Contextual hint under crosshair for blocks, farming, eating, and animal combat
+  // Contextual hint under crosshair for hostile mobs, blocks, farming, Bone Meal, Bow, eating, and safe TNT
   let targetLine: string | null = null;
   if (hud.targetMobName) {
-    targetLine = `${hud.targetMobName} (${hud.targetMobHp}/${hud.targetMobMaxHp} HP) · Left-Click Hit`;
+    targetLine = hud.targetMobHostile
+      ? `${hud.targetMobName} [HOSTILE] (${hud.targetMobHp}/${hud.targetMobMaxHp} HP) · Left-Click Strike`
+      : `${hud.targetMobName} (${hud.targetMobHp}/${hud.targetMobMaxHp} HP) · Left-Click Hit`;
   } else if (hud.targetBlockName) {
     if (hud.targetIsTnt) {
-      targetLine = 'TNT · Right-Click or X to Ignite';
-    } else if (hud.targetBlockName === 'Crafting Table') {
-      targetLine = 'Crafting Table · Right-Click to Open';
+      targetLine = 'TNT · Right-Click or X to Ignite (F Safe)';
+    } else if (hud.targetBlockName === 'Crafting Table' || hud.targetBlockName === 'Stone Furnace') {
+      targetLine = `${hud.targetBlockName} · Right-Click to Open`;
+    } else if (
+      activeItem?.id === BlockId.BoneMeal &&
+      (hud.targetBlockName === 'Wheat Sprouts' ||
+        hud.targetBlockName === 'Growing Wheat' ||
+        hud.targetBlockName === 'Oak Sapling')
+    ) {
+      targetLine = `${hud.targetBlockName} · Right-Click / F to Grow`;
     } else if (hud.targetBlockName === 'Ripe Wheat') {
       targetLine = 'Ripe Wheat · Break to Harvest';
     } else if (
@@ -166,10 +175,14 @@ export const GameHud: React.FC<GameHudProps> = ({
       targetLine = hud.targetBlockName;
     }
   } else if (activeItem?.foodValue && hud.hunger < hud.maxHunger) {
-    targetLine = `${activeItem.name} · Right-Click / F to Eat`;
+    targetLine = `${activeItem.name} (+${activeItem.foodValue} Food) · Right-Click / F to Eat`;
+  } else if (activeItem?.toolKind === 'bow') {
+    const arrows = hud.mode === 'creative' ? '∞' : String(hud.inventory[BlockId.Arrow] ?? 0);
+    targetLine = `Hunting Bow (${arrows} Arrows) · Right-Click / F to Shoot`;
   }
 
   const lowHunger = hud.mode === 'survival' && hud.hunger <= 4;
+  const starving = hud.mode === 'survival' && hud.hunger === 0;
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none select-none">
@@ -240,7 +253,13 @@ export const GameHud: React.FC<GameHudProps> = ({
         <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
           <path
             d="M9 2h2v7h7v2h-7v7H9v-7H2V9h7V2z"
-            fill={hud.targetMobName ? '#ff6b6b' : 'rgba(255,255,255,0.92)'}
+            fill={
+              hud.targetMobHostile
+                ? '#ff3b3b'
+                : hud.targetMobName
+                  ? '#ff9d6b'
+                  : 'rgba(255,255,255,0.92)'
+            }
             stroke="#000000"
             strokeWidth="1.2"
           />
@@ -256,7 +275,11 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
 
         {targetLine && (
-          <div className="mt-2 text-[11px] text-white mc-shadow whitespace-nowrap">
+          <div
+            className={`mt-2 text-[11px] mc-shadow whitespace-nowrap ${
+              hud.targetMobHostile ? 'text-[#ff7373] font-bold' : 'text-white'
+            }`}
+          >
             {targetLine}
           </div>
         )}
@@ -279,7 +302,14 @@ export const GameHud: React.FC<GameHudProps> = ({
         <div className="w-[378px] sm:w-[414px] max-w-[96vw] flex flex-col gap-1">
           {hud.mode === 'survival' && (
             <>
-              {/* Air Bubbles above Drumsticks when underwater */}
+              {/* Starving warning or Air Bubbles above Drumsticks */}
+              {starving && (
+                <div className="flex justify-end pr-0.5">
+                  <span className="text-[10px] font-bold text-[#ff5555] mc-shadow-sm animate-pulse">
+                    STARVING — EAT FOOD!
+                  </span>
+                </div>
+              )}
               {(hud.underwater || hud.oxygen < hud.maxOxygen) && (
                 <div className="flex justify-end gap-[2px] pr-0.5">
                   {Array.from({ length: hud.maxOxygen }).map((_, i) => (
@@ -350,7 +380,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               const isSelected = idx === hud.selectedSlot;
               const def = BLOCKS[itemId];
               const count = hud.inventory[itemId] ?? 0;
-              const isEmptySurvival = hud.mode === 'survival' && !def?.isTool && count <= 0;
+              const isEmptySurvival = hud.mode === 'survival' && count <= 0;
               const icon = blockIcons[itemId];
               const label = def?.name ?? 'Item';
 
@@ -376,7 +406,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                       style={{ backgroundColor: def?.particleColor ?? '#888' }}
                     />
                   )}
-                  {hud.mode === 'survival' && !def?.isTool && (
+                  {hud.mode === 'survival' && (!def?.isTool || count === 0) && (
                     <span className="absolute bottom-0 right-1 text-[10px] font-bold text-white mc-shadow-sm font-mono-nums leading-none">
                       {count}
                     </span>
