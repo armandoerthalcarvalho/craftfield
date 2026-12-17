@@ -3,6 +3,13 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { VoxelAudio } from './audio';
 import { BLOCKS, BlockId, CRAFTING_RECIPES, DEFAULT_HOTBAR, WorldPreset } from './blocks';
 import {
+  canEatFood,
+  canPlaceBlockInCell,
+  overlapsPlayerBox,
+  resolveSecondaryActionKind,
+  shouldTriggerFreeCursorTap,
+} from './interactions';
+import {
   BlockParticlePool,
   DroppedItemManager,
   FirstPersonViewmodel,
@@ -21,6 +28,7 @@ import {
   createStarterInventory,
   GameMode,
   loadSavedWorld,
+  normalizeWorldSeed,
   SavedWorldState,
   saveWorldState,
 } from './storage';
@@ -112,6 +120,16 @@ const _cloudDay = new THREE.Color('#ffffff');
 const _cloudSunset = new THREE.Color('#ffd0a6');
 const _lookDir = new THREE.Vector3();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+export function releaseWebGLSync(
+  gl: Pick<WebGL2RenderingContext, 'deleteSync' | 'isContextLost'>,
+  sync: WebGLSync | null,
+): null {
+  if (sync && !gl.isContextLost()) {
+    gl.deleteSync(sync);
+  }
+  return null;
+}
 
 function detectSoftwareGl(): boolean {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -249,7 +267,7 @@ export class CraftfieldEngine {
   private bowCooldown = 0;
   private playerHurtCooldown = 0;
   private placeCooldown = 0;
-  private justRequestedLockAt = 0;
+  private lastPointerLockAcquiredAt = -Infinity;
 
   // Input state
   private heldKeys = new Set<string>();
@@ -270,6 +288,7 @@ export class CraftfieldEngine {
   private hudSyncTimer = 0;
   private saveTimer = 0;
   private lightSyncTimer = 0;
+  private pendingSync: WebGLSync | null = null;
   private disposed = false;
 
   // Bound event listeners
@@ -323,12 +342,7 @@ export class CraftfieldEngine {
     this.camera = new THREE.PerspectiveCamera(72, aspect, 0.08, 220);
     this.scene.add(this.camera);
 
-    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-    const roomEnv = new RoomEnvironment();
-    this.scene.environment = pmremGenerator.fromScene(roomEnv, 0.04).texture;
-    this.scene.environmentIntensity = 0.42;
-    roomEnv.dispose();
-    pmremGenerator.dispose();
+    this.rebuildEnvironment();
 
     // 3. Warm Key Sun + Cool Sky/Ground Fill + Pooled Dynamic Lantern PointLights
     this.sunLight = new THREE.DirectionalLight(0xfff4dc, 2.25);
@@ -447,7 +461,9 @@ export class CraftfieldEngine {
     this.scene.add(this.chunkGroup);
 
     // 6. Targeted Block Outline & Mining Crack Overlay
-    const boxEdgeGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.006, 1.006, 1.006));
+    const boxTempGeo = new THREE.BoxGeometry(1.006, 1.006, 1.006);
+    const boxEdgeGeo = new THREE.EdgesGeometry(boxTempGeo);
+    boxTempGeo.dispose();
     const boxEdgeMat = new THREE.LineBasicMaterial({
       color: 0x11161d,
       transparent: true,
@@ -522,10 +538,13 @@ export class CraftfieldEngine {
     this.onContextLostBound = (e: Event) => {
       e.preventDefault();
       this.webglLost = true;
+      const gl = this.renderer.getContext() as WebGL2RenderingContext;
+      this.pendingSync = releaseWebGLSync(gl, this.pendingSync);
       this.emitHud();
     };
     this.onContextRestoredBound = () => {
       this.webglLost = false;
+      this.rebuildEnvironment();
       this.emitHud();
     };
 
@@ -689,12 +708,12 @@ export class CraftfieldEngine {
     this.timeOfDay = state.timeOfDay ?? 0.3;
     this.hotbar = state.hotbar?.length === 9 ? [...state.hotbar] : [...DEFAULT_HOTBAR];
     this.selectedSlot = Math.max(0, Math.min(8, state.selectedSlot ?? 1));
-    this.inventory = { ...createStarterInventory(), ...(state.inventory ?? {}) };
+    this.inventory = { ...(state.inventory ?? {}) };
     this.xp = state.xp ?? 0;
     this.blocksPlaced = state.blocksPlaced ?? 0;
     this.blocksMined = state.blocksMined ?? 0;
 
-    this.world = new VoxelWorld(this.seed, this.preset, state.edits);
+    this.world = new VoxelWorld(this.seed, this.preset, state.edits, state.waterSpread);
 
     for (const [cx, cz] of this.world.getAllChunkCoords()) {
       this.rebuildChunk(cx, cz);
@@ -812,7 +831,6 @@ export class CraftfieldEngine {
     this.hunger = Math.max(0, Math.min(this.maxHunger, this.hunger));
     this.oxygen = this.maxOxygen;
     this.deathCause = null;
-    this.justRequestedLockAt = performance.now();
     this.requestPointerLockSafe();
     this.emitHud();
   }
@@ -821,7 +839,6 @@ export class CraftfieldEngine {
     this.audio.unlock();
     this.screen = 'playing';
     this.viewmodel.group.visible = true;
-    this.justRequestedLockAt = performance.now();
     this.requestPointerLockSafe();
     this.emitHud();
   }
@@ -870,7 +887,6 @@ export class CraftfieldEngine {
     this.screen = 'playing';
     this.viewmodel.group.visible = true;
     this.persistNow();
-    this.justRequestedLockAt = performance.now();
     this.requestPointerLockSafe();
     this.emitHud();
   }
@@ -899,8 +915,18 @@ export class CraftfieldEngine {
     this.emitHud();
   }
 
+  private rebuildEnvironment() {
+    this.scene.environment?.dispose();
+    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = new RoomEnvironment();
+    this.scene.environment = pmremGenerator.fromScene(roomEnv, 0.04).texture;
+    this.scene.environmentIntensity = 0.42;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+  }
+
   public setMuted(muted: boolean) {
-    this.audio.muted = muted;
+    this.audio.setMuted(muted);
     this.emitHud();
   }
 
@@ -976,9 +1002,7 @@ export class CraftfieldEngine {
   public generateNewWorld(preset: WorldPreset = this.preset, customSeed?: number, autoPlay = true) {
     clearSavedWorld();
     const chosenSeed =
-      typeof customSeed === 'number' && !Number.isNaN(customSeed) && customSeed > 0
-        ? Math.floor(customSeed)
-        : Math.floor(Math.random() * 899999 + 100000);
+      normalizeWorldSeed(customSeed) ?? Math.floor(Math.random() * 899999 + 100000);
     const fresh = createFreshWorldState(chosenSeed, this.mode, preset);
     this.loadWorldFromState(fresh);
     this.persistNow();
@@ -1011,7 +1035,6 @@ export class CraftfieldEngine {
     try {
       const dom = this.renderer.domElement;
       if (document.pointerLockElement !== dom && dom.requestPointerLock) {
-        this.justRequestedLockAt = performance.now();
         const res = dom.requestPointerLock() as unknown as Promise<void> | undefined;
         if (res && typeof res.catch === 'function') {
           res.catch(() => {});
@@ -1049,6 +1072,7 @@ export class CraftfieldEngine {
       blocksPlaced: this.blocksPlaced,
       blocksMined: this.blocksMined,
       edits: { ...this.world.edits },
+      waterSpread: this.world.getWaterSpreadState(),
     });
   }
 
@@ -1066,6 +1090,9 @@ export class CraftfieldEngine {
     const locked = document.pointerLockElement === this.renderer.domElement;
     const wasLocked = this.pointerLocked;
     this.pointerLocked = locked;
+    if (!wasLocked && locked) {
+      this.lastPointerLockAcquiredAt = performance.now();
+    }
     if (wasLocked && !locked && this.screen === 'playing') {
       this.pauseGame();
     } else {
@@ -1082,10 +1109,16 @@ export class CraftfieldEngine {
   private undoLastEdit() {
     if (this.mode !== 'creative' || this.undoStack.length === 0) return;
     const entry = this.undoStack.pop()!;
+    if (BLOCKS[entry.prevBlock]?.solid && this.isBlockOverlappingPlayer(entry.x, entry.y, entry.z)) {
+      this.undoStack.push(entry);
+      this.pushToast('Step clear to undo');
+      return;
+    }
     const dirty = this.world.setBlock(entry.x, entry.y, entry.z, entry.prevBlock);
     for (const [cx, cz] of dirty) this.rebuildChunk(cx, cz);
     this.audio.playPlace('stone');
     this.pushToast('Undid last block edit');
+    this.syncDynamicLights();
     this.emitHud();
   }
 
@@ -1248,20 +1281,29 @@ export class CraftfieldEngine {
 
   private handleMouseUp(e: MouseEvent) {
     // Free-cursor fallback tap (< 5px drag, and not right after lock acquisition)
-    if (this.isDraggingLook && !this.pointerLocked && this.screen === 'playing') {
-      const dist = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
-      const justLocked = performance.now() - this.justRequestedLockAt < 120;
-      if (dist < 5 && this.dragMovedPx < 6 && !justLocked) {
-        if (this.dragButton === 0) {
-          if (!this.tryAttackMob()) {
-            const targetDef = this.currentTarget ? BLOCKS[this.currentTarget.block] : null;
-            if (this.mode === 'creative' || (targetDef && targetDef.hardness <= 0.2)) {
-              this.tryInstantBreak();
-            }
+    if (
+      this.isDraggingLook &&
+      this.screen === 'playing' &&
+      shouldTriggerFreeCursorTap({
+        pointerLocked: this.pointerLocked,
+        startX: this.dragStartX,
+        startY: this.dragStartY,
+        endX: e.clientX,
+        endY: e.clientY,
+        movedPx: this.dragMovedPx,
+        nowMs: performance.now(),
+        lockAcquiredAtMs: this.lastPointerLockAcquiredAt,
+      })
+    ) {
+      if (this.dragButton === 0) {
+        if (!this.tryAttackMob()) {
+          const targetDef = this.currentTarget ? BLOCKS[this.currentTarget.block] : null;
+          if (this.mode === 'creative' || (targetDef && targetDef.hardness <= 0.2)) {
+            this.tryInstantBreak();
           }
-        } else if (this.dragButton === 2) {
-          this.trySecondaryAction(true);
         }
+      } else if (this.dragButton === 2) {
+        this.trySecondaryAction(true);
       }
     }
 
@@ -1446,15 +1488,37 @@ export class CraftfieldEngine {
 
     const heldId = this.hotbar[this.selectedSlot];
     const heldDef = BLOCKS[heldId];
+    const action = resolveSecondaryActionKind({
+      targetBlock: this.currentTarget ? this.currentTarget.block : null,
+      heldDef,
+      sneaking: this.sneaking,
+      allowTntIgnite,
+    });
 
-    // 1. Eating food restores Hunger & Health and clears starvation timer immediately!
-    if (heldDef?.foodValue) {
+    // 1. Right-clicking / F on Crafting Table or Stone Furnace opens the Workbench (unless sneaking)
+    if (action === 'workbench') {
+      this.toggleInventory();
+      this.placeCooldown = 0.25;
+      return;
+    }
+
+    // 2. Eating food restores Hunger & Health and clears starvation timer immediately!
+    if (action === 'eat' && heldDef?.foodValue) {
       if (!this.hasItem(heldId)) {
         this.pushToast(`Out of ${heldDef.name}`);
         this.placeCooldown = 0.25;
         return;
       }
-      if (this.mode === 'survival' && this.hunger >= this.maxHunger && this.health >= this.maxHealth) {
+      if (
+        !canEatFood({
+          mode: this.mode,
+          hunger: this.hunger,
+          maxHunger: this.maxHunger,
+          health: this.health,
+          maxHealth: this.maxHealth,
+          healValue: heldDef.healValue,
+        })
+      ) {
         this.pushToast('Already full!');
         this.placeCooldown = 0.35;
         return;
@@ -1492,8 +1556,8 @@ export class CraftfieldEngine {
       return;
     }
 
-    // 2. Hunting Bow shoots physical 3D arrows!
-    if (heldDef?.toolKind === 'bow') {
+    // 3. Hunting Bow shoots physical 3D arrows!
+    if (action === 'bow') {
       if (this.bowCooldown > 0) return;
       if (!this.hasItem(BlockId.Bow)) {
         this.pushToast('Craft a Hunting Bow first');
@@ -1523,8 +1587,8 @@ export class CraftfieldEngine {
       return;
     }
 
-    // 3. If not looking directly at a block, greet nearby passive wildlife
-    if (!this.currentTarget) {
+    // 4. If not looking directly at a block, greet nearby passive wildlife
+    if (action === 'greet' || !this.currentTarget) {
       const greeted = this.wildlife.interactNear(this.pos.x, this.pos.y, this.pos.z);
       if (greeted) {
         this.audio.playAnimalVoice(greeted.kind);
@@ -1536,8 +1600,8 @@ export class CraftfieldEngine {
 
     const hit = this.currentTarget;
 
-    // 4. Bone Meal instantly matures Wheat or grows Oak Saplings into full trees!
-    if (heldId === BlockId.BoneMeal) {
+    // 5. Bone Meal instantly matures Wheat or grows Oak Saplings into full trees!
+    if (action === 'bone_meal') {
       if (!this.hasItem(BlockId.BoneMeal)) {
         this.pushToast('Out of Bone Meal');
         return;
@@ -1557,7 +1621,14 @@ export class CraftfieldEngine {
         return;
       }
       if (hit.block === BlockId.OakSapling) {
-        const dirty = this.world.growOakTree(hit.x, hit.y, hit.z);
+        const dirty = this.world.growOakTree(hit.x, hit.y, hit.z, (bx, by, bz) =>
+          this.isBlockOverlappingPlayer(bx, by, bz),
+        );
+        if (dirty.length === 0) {
+          this.pushToast('Not enough room to grow Oak Tree');
+          this.placeCooldown = 0.25;
+          return;
+        }
         for (const [cx, cz] of dirty) this.rebuildChunk(cx, cz);
         if (this.mode === 'survival') {
           this.inventory[BlockId.BoneMeal] = Math.max(0, (this.inventory[BlockId.BoneMeal] ?? 0) - 1);
@@ -1576,30 +1647,20 @@ export class CraftfieldEngine {
       return;
     }
 
-    // 5. Right-clicking / F on Crafting Table or Stone Furnace opens the Workbench!
-    if ((hit.block === BlockId.CraftingTable || hit.block === BlockId.Furnace) && !this.sneaking) {
-      this.toggleInventory();
-      this.placeCooldown = 0.25;
-      return;
-    }
-
     // 6. Right-clicking TNT ignites it (ONLY when allowTntIgnite is true — F NEVER blows up TNT!)
-    if (hit.block === BlockId.TNT && !this.sneaking) {
+    if (action === 'tnt') {
       if (allowTntIgnite) {
         this.igniteTnt(hit.x, hit.y, hit.z);
         this.placeCooldown = 0.25;
         return;
       }
-      // Pressing F while looking at TNT will never detonate it!
-      if (!heldDef?.placeable) {
-        this.pushToast('F is safe — use Right-Click or X to ignite TNT');
-        this.placeCooldown = 0.35;
-        return;
-      }
+      this.pushToast('F is safe — use Right-Click or X to ignite TNT');
+      this.placeCooldown = 0.35;
+      return;
     }
 
     // 7. Iron Hoe tills Grass / Dirt into moist Farmland!
-    if (heldDef?.toolKind === 'hoe') {
+    if (action === 'hoe' && heldDef) {
       if (!this.hasItem(heldId)) {
         this.pushToast(`Craft ${heldDef.name} first`);
         return;
@@ -1629,7 +1690,7 @@ export class CraftfieldEngine {
     }
 
     // 8. Planting Wheat Seeds onto Farmland (or auto-tilling Grass/Dirt for effortless farming!)
-    if (heldDef?.plantsBlock) {
+    if (action === 'plant_seeds' && heldDef?.plantsBlock) {
       if (!this.hasItem(heldId)) {
         this.pushToast(`Out of ${heldDef.name}`);
         return;
@@ -1692,9 +1753,14 @@ export class CraftfieldEngine {
     const pz = replaceTallGrass ? hit.z : hit.z + hit.nz;
     if (!this.world.inBounds(px, py, pz)) return;
 
-    // Never overwrite existing solid blocks
+    // Never overwrite existing solid blocks or place crossPlants underwater
     const existing = this.world.getBlock(px, py, pz);
-    if (existing !== BlockId.Air && existing !== BlockId.Water && existing !== BlockId.TallGrass) {
+    const cellCheck = canPlaceBlockInCell(existing, def);
+    if (!cellCheck.ok) {
+      if (cellCheck.reason === 'underwater') {
+        this.pushToast('Cannot place underwater');
+        this.placeCooldown = 0.25;
+      }
       return;
     }
 
@@ -1709,15 +1775,8 @@ export class CraftfieldEngine {
     }
 
     // Prevent placing solid block inside player's body
-    if (def.solid) {
-      const overlapsPlayer =
-        px + 1 > this.pos.x - PLAYER_RADIUS &&
-        px < this.pos.x + PLAYER_RADIUS &&
-        py + 1 > this.pos.y + 0.02 &&
-        py < this.pos.y + PLAYER_HEIGHT &&
-        pz + 1 > this.pos.z - PLAYER_RADIUS &&
-        pz < this.pos.z + PLAYER_RADIUS;
-      if (overlapsPlayer) return;
+    if (def.solid && this.isBlockOverlappingPlayer(px, py, pz)) {
+      return;
     }
 
     if (this.mode === 'creative') {
@@ -1749,10 +1808,25 @@ export class CraftfieldEngine {
   }
 
   private igniteTnt(x: number, y: number, z: number, fuse = 2.2) {
-    const dirty = this.world.setBlock(x, y, z, BlockId.Air);
-    for (const [cx, cz] of dirty) this.rebuildChunk(cx, cz);
-    this.tntManager.spawn(x, y, z, fuse);
+    if (this.world.getBlock(x, y, z) !== BlockId.TNT) return;
+    if (!this.tntManager.spawn(x, y, z, fuse)) {
+      this.pushToast('Too many active TNTs');
+      return;
+    }
+    const dirtySet = new Map<string, [number, number]>();
+    for (const [cx, cz] of this.world.setBlock(x, y, z, BlockId.Air)) {
+      dirtySet.set(`${cx},${cz}`, [cx, cz]);
+    }
+    const above = this.world.getBlock(x, y + 1, z);
+    if (above !== BlockId.Air && BLOCKS[above]?.requiresSoil) {
+      for (const [cx, cz] of this.world.setBlock(x, y + 1, z, BlockId.Air)) {
+        dirtySet.set(`${cx},${cz}`, [cx, cz]);
+      }
+      this.spawnBlockDrops(x, y + 1, z, above);
+    }
+    for (const [cx, cz] of dirtySet.values()) this.rebuildChunk(cx, cz);
     this.audio.playFuse();
+    this.syncDynamicLights();
     this.pushToast('TNT Ignited — Stand Back!');
   }
 
@@ -1795,7 +1869,6 @@ export class CraftfieldEngine {
           if (b === BlockId.Air || b === BlockId.Water || BLOCKS[b]?.blastResistant) continue;
 
           if (b === BlockId.TNT) {
-            markDirty(this.world.setBlock(bx, by, bz, BlockId.Air));
             chainTnts.push([bx, by, bz]);
             continue;
           }
@@ -1815,11 +1888,20 @@ export class CraftfieldEngine {
       }
     }
 
-    for (const [ccx, ccz] of dirtyCoords) this.rebuildChunk(ccx, ccz);
+    let spawnedChainCount = 0;
     for (const [tx, ty, tz] of chainTnts) {
-      this.tntManager.spawn(tx, ty, tz, 0.55);
+      if (this.tntManager.spawn(tx, ty, tz, 0.55)) {
+        markDirty(this.world.setBlock(tx, ty, tz, BlockId.Air));
+        const above = this.world.getBlock(tx, ty + 1, tz);
+        if (above !== BlockId.Air && BLOCKS[above]?.requiresSoil) {
+          markDirty(this.world.setBlock(tx, ty + 1, tz, BlockId.Air));
+          this.spawnBlockDrops(tx, ty + 1, tz, above);
+        }
+        spawnedChainCount++;
+      }
     }
-    if (chainTnts.length > 0) this.audio.playFuse();
+    for (const [ccx, ccz] of dirtyCoords) this.rebuildChunk(ccx, ccz);
+    if (spawnedChainCount > 0) this.audio.playFuse();
 
     this.particles.burst(cx - 0.5, cy - 0.5, cz - 0.5, '#ff8e3c', 28, 2.3);
     this.particles.burst(cx - 0.5, cy - 0.5, cz - 0.5, '#7c828a', 26, 2.0);
@@ -1853,6 +1935,19 @@ export class CraftfieldEngine {
 
     this.syncDynamicLights();
     this.emitHud();
+  }
+
+  private isBlockOverlappingPlayer(bx: number, by: number, bz: number): boolean {
+    return overlapsPlayerBox(
+      bx,
+      by,
+      bz,
+      this.pos.x,
+      this.pos.y,
+      this.pos.z,
+      PLAYER_RADIUS,
+      PLAYER_HEIGHT,
+    );
   }
 
   private collidesAt(x: number, y: number, z: number): boolean {
@@ -2307,13 +2402,17 @@ export class CraftfieldEngine {
         }
       } else if (id === BlockId.OakSapling) {
         if (Math.random() < 0.14) {
-          const grownChunks = this.world.growOakTree(gx, gy, gz);
-          for (const [cx, cz] of grownChunks) {
-            dirtyMap.set(`${cx},${cz}`, [cx, cz]);
-          }
-          this.particles.burst(gx, gy + 2, gz, '#52a33a', 14, 1.1);
-          if (Math.hypot(this.pos.x - gx, this.pos.z - gz) < 28) {
-            this.audio.playTreeGrow();
+          const grownChunks = this.world.growOakTree(gx, gy, gz, (bx, by, bz) =>
+            this.isBlockOverlappingPlayer(bx, by, bz),
+          );
+          if (grownChunks.length > 0) {
+            for (const [cx, cz] of grownChunks) {
+              dirtyMap.set(`${cx},${cz}`, [cx, cz]);
+            }
+            this.particles.burst(gx, gy + 2, gz, '#52a33a', 14, 1.1);
+            if (Math.hypot(this.pos.x - gx, this.pos.z - gz) < 28) {
+              this.audio.playTreeGrow();
+            }
           }
         }
       }
@@ -2648,15 +2747,31 @@ export class CraftfieldEngine {
 
   private afterDraw(cb: () => void) {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (this.webglLost || gl.isContextLost() || typeof gl.fenceSync !== 'function') {
+      this.pendingSync = releaseWebGLSync(gl, this.pendingSync);
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
+    this.pendingSync = releaseWebGLSync(gl, this.pendingSync);
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!sync) {
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
+    this.pendingSync = sync;
     gl.flush();
     const poll = () => {
       if (this.disposed) return;
-      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (this.webglLost || gl.isContextLost()) {
+        this.pendingSync = releaseWebGLSync(gl, this.pendingSync);
+        this.frameId = window.setTimeout(cb, 80);
+        return;
+      }
+      const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
       if (state === gl.UNSIGNALED) {
         this.frameId = window.setTimeout(poll, 5);
       } else {
-        if (sync) gl.deleteSync(sync);
+        this.pendingSync = releaseWebGLSync(gl, this.pendingSync);
         this.frameId = window.setTimeout(cb, 80);
       }
     };
@@ -2839,7 +2954,12 @@ export class CraftfieldEngine {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
+    this.exitPointerLockSafe();
     this.persistNow();
+    this.audio.dispose();
+
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    this.pendingSync = releaseWebGLSync(gl, this.pendingSync);
 
     window.removeEventListener('resize', this.onResizeBound);
     window.removeEventListener('keydown', this.onKeyDownBound);
@@ -2887,6 +3007,7 @@ export class CraftfieldEngine {
     (this.moonMesh.material as THREE.Material).dispose();
     this.starPoints.geometry.dispose();
     (this.starPoints.material as THREE.Material).dispose();
+    this.sunLight.dispose();
     this.scene.environment?.dispose();
     this.renderer.dispose();
 

@@ -48,6 +48,9 @@ jobs:
       - name: Typecheck
         run: npm run lint
 
+      - name: Run tests
+        run: npm test
+
       - name: Build production bundle
         run: npm run build
 

@@ -1553,7 +1553,7 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     name: 'Hay Bale',
     output: BlockId.HayBale,
     outputCount: 1,
-    xpReward: 3,
+    xpReward: 0,
     category: 'food',
     ingredients: [{ block: BlockId.Wheat, count: 4 }],
   },
@@ -1562,7 +1562,7 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     name: 'Unpack Wheat',
     output: BlockId.Wheat,
     outputCount: 4,
-    xpReward: 1,
+    xpReward: 0,
     category: 'food',
     ingredients: [{ block: BlockId.HayBale, count: 1 }],
   },
@@ -1753,7 +1753,7 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     category: 'building',
     ingredients: [
       { block: BlockId.Cobblestone, count: 2 },
-      { block: BlockId.OakLeaves, count: 2 },
+      { block: BlockId.OakSapling, count: 1 },
     ],
   },
   {
@@ -1893,7 +1893,7 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     xpReward: 12,
     category: 'building',
     ingredients: [
-      { block: BlockId.Stone, count: 4 },
+      { block: BlockId.Cobblestone, count: 4 },
       { block: BlockId.CoalOre, count: 2 },
       { block: BlockId.DiamondOre, count: 1 },
     ],

@@ -14,6 +14,27 @@ import { MAX_WORLD_X, MAX_WORLD_Z, MIN_WORLD_X, MIN_WORLD_Z, VoxelWorld, WATER_L
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
 
+export const MAX_PRIMED_TNT = 64;
+
+export function hasLineOfSight(
+  world: VoxelWorld,
+  ox: number,
+  oy: number,
+  oz: number,
+  tx: number,
+  ty: number,
+  tz: number,
+): boolean {
+  if (BLOCKS[world.getBlock(ox, oy, oz)]?.solid) return false;
+  const dx = tx - ox;
+  const dy = ty - oy;
+  const dz = tz - oz;
+  const dist = Math.hypot(dx, dy, dz);
+  if (dist < 0.001) return true;
+  const hit = world.raycast(ox, oy, oz, dx / dist, dy / dist, dz / dist, dist, true);
+  return hit === null || hit.distance >= dist - 0.05;
+}
+
 function createContactShadowTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 64;
@@ -494,10 +515,14 @@ export class WildlifeManager {
     if (Math.abs(sx) > 50 || Math.abs(sz) > 50) return false;
     const sy = world.getSurfaceHeight(sx, sz);
     if (sy <= WATER_LEVEL && world.preset !== 'flat') return false;
-    // Ensure head clearance for 2-block-tall mobs
+    // Ensure head clearance and dry ground for mobs
+    const b1 = world.getBlock(sx, sy + 1, sz);
+    const b2 = world.getBlock(sx, sy + 2, sz);
     if (
-      BLOCKS[world.getBlock(sx, sy + 1, sz)]?.solid ||
-      BLOCKS[world.getBlock(sx, sy + 2, sz)]?.solid
+      BLOCKS[b1]?.solid ||
+      BLOCKS[b2]?.solid ||
+      b1 === BlockId.Water ||
+      b2 === BlockId.Water
     ) {
       return false;
     }
@@ -1339,6 +1364,7 @@ export class WildlifeManager {
     canHarmPlayer: boolean,
     callbacks?: MobUpdateCallbacks,
   ) {
+    const pendingExplosions: [number, number, number][] = [];
     for (let idx = this.mobs.length - 1; idx >= 0; idx--) {
       const m = this.mobs[idx];
       if (m.voiceCooldown > 0) m.voiceCooldown = Math.max(0, m.voiceCooldown - dt);
@@ -1380,10 +1406,14 @@ export class WildlifeManager {
       const dist3D = Math.hypot(dxP, dyP, dzP);
 
       const isAggressive = (m.hostile || m.angry) && canHarmPlayer && dist3D < 22;
+      const mobEyeY = m.y + Math.min(1.45, m.height * 0.8);
+      const playerChestY = playerY + 1.2;
+      const canSeePlayer =
+        isAggressive && hasLineOfSight(world, m.x, mobEyeY, m.z, playerX, playerChestY, playerZ);
 
       // Creeper fuse logic (lethal!)
       if (m.kind === 'creeper') {
-        if (isAggressive && dist3D < 3.4) {
+        if (isAggressive && canSeePlayer && dist3D < 3.4) {
           if (!m.hissPlayed) {
             m.hissPlayed = true;
             callbacks?.onCreeperHiss(m.x, m.y + 1, m.z);
@@ -1404,20 +1434,21 @@ export class WildlifeManager {
             const ez = m.z;
             this.group.remove(m.group);
             this.mobs.splice(idx, 1);
-            callbacks?.onCreeperExplode(ex, ey, ez);
+            pendingExplosions.push([ex, ey, ez]);
             continue;
           }
         } else if (m.fuseTimer > 0) {
           m.fuseTimer = Math.max(0, m.fuseTimer - dt * 1.5);
-          m.group.scale.setScalar(1 + m.fuseTimer * 0.12);
-          if (m.fuseTimer === 0) {
-            m.hissPlayed = false;
-            m.group.scale.setScalar(1);
-            if (m.hitFlashTimer <= 0) {
-              for (let i = 0; i < m.bodyMeshes.length; i++) {
-                m.bodyMeshes[i].material = m.originalMats[i];
-              }
+          m.hissPlayed = false;
+          if (m.hitFlashTimer <= 0) {
+            for (let i = 0; i < m.bodyMeshes.length; i++) {
+              m.bodyMeshes[i].material = m.originalMats[i];
             }
+          }
+          if (m.fuseTimer === 0) {
+            m.group.scale.setScalar(1);
+          } else {
+            m.group.scale.setScalar(1 + m.fuseTimer * 0.12);
           }
         }
       }
@@ -1439,8 +1470,8 @@ export class WildlifeManager {
           } else {
             desiredMove = false;
           }
-          // Shoot arrow at player!
-          if (dist3D < 17 && m.attackCooldown <= 0 && callbacks) {
+          // Shoot arrow at player only with clear line of sight!
+          if (canSeePlayer && dist3D < 17 && m.attackCooldown <= 0 && callbacks) {
             m.attackCooldown = 2.15;
             const ox = m.x;
             const oy = m.y + 1.48;
@@ -1454,15 +1485,15 @@ export class WildlifeManager {
         } else {
           // Zombie, Spider, Angry Wolf pursue directly
           desiredMove = dist3D > 1.35;
-          if (m.kind === 'spider' && dist3D < 4.4 && dist3D > 1.7 && Math.abs(m.vy) < 0.05) {
+          if (m.kind === 'spider' && canSeePlayer && dist3D < 4.4 && dist3D > 1.7 && Math.abs(m.vy) < 0.05) {
             // Spider pounce leap!
             const lLen = Math.hypot(dxP, dzP) || 1;
             m.vx += (dxP / lLen) * 5.2;
             m.vz += (dzP / lLen) * 5.2;
             m.vy = 5.1;
           }
-          // Melee strike on contact
-          if (dist3D < (m.kind === 'spider' ? 1.85 : 1.72) && m.attackCooldown <= 0 && callbacks) {
+          // Melee strike on contact only with clear line of sight
+          if (canSeePlayer && dist3D < (m.kind === 'spider' ? 1.85 : 1.72) && m.attackCooldown <= 0 && callbacks) {
             m.attackCooldown = m.kind === 'spider' ? 0.9 : 1.05;
             const dmg = m.kind === 'zombie' ? 3 : m.kind === 'spider' ? 3 : 2;
             const lLen = Math.hypot(dxP, dzP) || 1;
@@ -1525,10 +1556,29 @@ export class WildlifeManager {
         } else if (!isAggressive) {
           m.targetYaw += Math.PI * 0.78;
         } else {
-          // Hostile sidestep around obstacle
+          // Hostile sidestep around obstacle with full clearance, water & bounds checks
           const sideX = m.x + Math.cos(m.yaw) * effectiveSpeed * 0.65 * dt;
           const sideZ = m.z - Math.sin(m.yaw) * effectiveSpeed * 0.65 * dt;
-          if (!BLOCKS[world.getBlock(Math.floor(sideX), Math.floor(m.y + 0.5), Math.floor(sideZ))]?.solid) {
+          const sGroundY = world.findGroundBelow(sideX, m.y + 0.5, sideZ);
+          const sTopBlock = world.getBlock(Math.floor(sideX), sGroundY, Math.floor(sideZ));
+          const sAboveBlock = world.getBlock(Math.floor(sideX), sGroundY + 1, Math.floor(sideZ));
+          const sFootClear = !BLOCKS[sAboveBlock]?.solid;
+          const sHeadClear =
+            m.height <= 1.1 ||
+            !BLOCKS[world.getBlock(Math.floor(sideX), sGroundY + 2, Math.floor(sideZ))]?.solid;
+          const sHeightDelta = sGroundY + 1 - m.y;
+          const sNextIsWater = sAboveBlock === BlockId.Water || sTopBlock === BlockId.Water;
+          const sWaterAllowed =
+            mobInWater || (!sNextIsWater && (sGroundY > WATER_LEVEL || world.preset === 'flat'));
+          if (
+            sFootClear &&
+            sHeadClear &&
+            sWaterAllowed &&
+            sHeightDelta <= (mobInWater ? 1.25 : 1.05) &&
+            sHeightDelta >= -1.8 &&
+            Math.abs(sideX) < 52 &&
+            Math.abs(sideZ) < 52
+          ) {
             m.x = sideX;
             m.z = sideZ;
           }
@@ -1558,7 +1608,7 @@ export class WildlifeManager {
         m.head.rotation.x = isAggressive ? 0 : 0.2 + Math.sin(m.walkPhase) * 0.1;
         if (m.kind !== 'spider') {
           for (const leg of m.legs) {
-            leg.rotation.x *= 1 - Math.exp(-10 * dt);
+            leg.rotation.x *= Math.exp(-10 * dt);
           }
         }
       }
@@ -1597,6 +1647,10 @@ export class WildlifeManager {
 
       m.group.position.set(m.x, m.y, m.z);
       m.group.rotation.y = m.yaw;
+    }
+
+    for (const [ex, ey, ez] of pendingExplosions) {
+      callbacks?.onCreeperExplode(ex, ey, ez);
     }
   }
 
@@ -2401,6 +2455,13 @@ export class DroppedItemManager {
         d.vy -= 16 * dt;
       }
       d.y += d.vy * dt;
+      if (d.vy > 0) {
+        const ceilingBlock = world.getBlock(d.x, d.y + 0.2, d.z);
+        if (BLOCKS[ceilingBlock]?.solid) {
+          d.y = Math.floor(d.y + 0.2) - 0.2;
+          d.vy = 0;
+        }
+      }
       if (d.y <= floorY) {
         d.y = floorY;
         d.vy = 0;
@@ -2747,7 +2808,8 @@ export class PrimedTntManager {
     this.matFlash = new THREE.MeshBasicMaterial({ color: 0xfff8dc });
   }
 
-  public spawn(bx: number, by: number, bz: number, fuseSeconds = 2.2) {
+  public spawn(bx: number, by: number, bz: number, fuseSeconds = 2.2): boolean {
+    if (this.items.length >= MAX_PRIMED_TNT) return false;
     const mesh = new THREE.Mesh(this.geo, this.matRed);
     mesh.position.set(bx + 0.5, by + 0.5, bz + 0.5);
     this.group.add(mesh);
@@ -2760,6 +2822,7 @@ export class PrimedTntManager {
       fuse: fuseSeconds,
       smokeTimer: 0,
     });
+    return true;
   }
 
   public update(
@@ -2768,11 +2831,19 @@ export class PrimedTntManager {
     particles: BlockParticlePool,
     onDetonate: (x: number, y: number, z: number) => void,
   ) {
+    const detonations: [number, number, number][] = [];
     for (let i = this.items.length - 1; i >= 0; i--) {
       const t = this.items[i];
       t.fuse -= dt;
       t.vy -= 18 * dt;
       t.y += t.vy * dt;
+      if (t.vy > 0) {
+        const ceilingBlock = world.getBlock(t.x, t.y + 0.49, t.z);
+        if (BLOCKS[ceilingBlock]?.solid) {
+          t.y = Math.floor(t.y + 0.49) - 0.49;
+          t.vy = 0;
+        }
+      }
 
       // Pass bottom of TNT cube (t.y - 0.45) so overhead ceilings never pull TNT upward
       const floorY = world.findGroundBelow(t.x, t.y - 0.45, t.z) + 1.5;
@@ -2797,8 +2868,12 @@ export class PrimedTntManager {
       if (t.fuse <= 0) {
         this.group.remove(t.mesh);
         this.items.splice(i, 1);
-        onDetonate(t.x, t.y, t.z);
+        detonations.push([t.x, t.y, t.z]);
       }
+    }
+
+    for (const [dx, dy, dz] of detonations) {
+      onDetonate(dx, dy, dz);
     }
   }
 

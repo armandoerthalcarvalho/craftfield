@@ -13,6 +13,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test \"tests/*.test.ts\"",
     "ci": "npm run lint && npm run build"
   },
   "dependencies": {

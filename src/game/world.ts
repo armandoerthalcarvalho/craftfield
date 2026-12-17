@@ -37,7 +37,12 @@ export class VoxelWorld {
   public spawnPoint: [number, number, number] = [5.5, 24, 13.5];
   public chimneyTop: [number, number, number] | null = null;
 
-  constructor(seed: number, preset: WorldPreset = 'valley', savedEdits?: Record<string, number>) {
+  constructor(
+    seed: number,
+    preset: WorldPreset = 'valley',
+    savedEdits?: Record<string, number>,
+    savedWaterSpread?: Record<string, number>,
+  ) {
     this.seed = seed;
     this.preset = preset;
     this.noise = new SeededNoise(seed);
@@ -52,25 +57,42 @@ export class VoxelWorld {
     }
 
     if (savedEdits) {
-      this.edits = { ...savedEdits };
+      const validEdits: Record<string, number> = {};
+      const validCoords: [number, number, number][] = [];
       for (const [key, blockId] of Object.entries(savedEdits)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        if (!/^-?\d+,-?\d+,-?\d+$/.test(key)) continue;
+        if (typeof blockId !== 'number' || !Number.isInteger(blockId)) continue;
+        const def = BLOCKS[blockId as BlockId];
+        if (!def || def.isTool || def.isItem || def.unbreakable) continue;
         const [sx, sy, sz] = key.split(',');
         const x = Number(sx);
         const y = Number(sy);
         const z = Number(sz);
-        if (!Number.isNaN(x) && !Number.isNaN(y) && !Number.isNaN(z)) {
-          this.setBlockRaw(x, y, z, blockId as BlockId);
+        if (y >= 1 && this.inBounds(x, y, z) && this.setBlockRaw(x, y, z, blockId as BlockId)) {
+          validEdits[key] = blockId;
+          validCoords.push([x, y, z]);
+        }
+      }
+      this.edits = validEdits;
+      if (savedWaterSpread) {
+        for (const [key, dist] of Object.entries(savedWaterSpread)) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+          if (!/^-?\d+,-?\d+,-?\d+$/.test(key)) continue;
+          if (typeof dist !== 'number') continue;
+          if (dist !== -1 && (!Number.isInteger(dist) || dist < 1 || dist > 6)) continue;
+          const [sx, sy, sz] = key.split(',');
+          const x = Number(sx);
+          const y = Number(sy);
+          const z = Number(sz);
+          if (this.inBounds(x, y, z) && this.getBlock(x, y, z) === BlockId.Water) {
+            this.waterSpreadDist.set(key, dist);
+          }
         }
       }
       // Resume any water flow around saved edits
-      for (const key of Object.keys(savedEdits)) {
-        const [sx, sy, sz] = key.split(',');
-        const x = Number(sx);
-        const y = Number(sy);
-        const z = Number(sz);
-        if (!Number.isNaN(x) && !Number.isNaN(y) && !Number.isNaN(z)) {
-          this.scheduleWaterAround(x, y, z);
-        }
+      for (const [x, y, z] of validCoords) {
+        this.scheduleWaterAround(x, y, z);
       }
     }
 
@@ -79,6 +101,20 @@ export class VoxelWorld {
 
     const sy = this.getSurfaceHeight(5, 13);
     this.spawnPoint = [5.5, Math.max(sy + 1.05, WATER_LEVEL + 2), 13.5];
+  }
+
+  public getWaterSpreadState(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [key, dist] of this.waterSpreadDist.entries()) {
+      const [sx, sy, sz] = key.split(',');
+      const x = Number(sx);
+      const y = Number(sy);
+      const z = Number(sz);
+      if (this.inBounds(x, y, z) && this.getBlock(x, y, z) === BlockId.Water) {
+        out[key] = dist;
+      }
+    }
+    return out;
   }
 
   public static chunkKey(cx: number, cz: number): string {
@@ -448,14 +484,37 @@ export class VoxelWorld {
   }
 
   /** Grows a planted Oak Sapling into a full 3D oak tree and returns all dirty chunk coords */
-  public growOakTree(tx: number, ty: number, tz: number): [number, number][] {
+  public growOakTree(
+    tx: number,
+    ty: number,
+    tz: number,
+    isBlocked?: (x: number, y: number, z: number) => boolean,
+  ): [number, number][] {
+    const canClearColumn = (h: number): boolean => {
+      if (ty + h + 2 >= WORLD_HEIGHT) return false;
+      if (isBlocked?.(tx, ty, tz)) return false;
+      for (let y = 1; y < h; y++) {
+        const cur = this.getBlock(tx, ty + y, tz);
+        if (cur !== BlockId.Air && cur !== BlockId.OakLeaves && !BLOCKS[cur]?.crossPlant) {
+          return false;
+        }
+        if (isBlocked?.(tx, ty + y, tz)) return false;
+      }
+      return true;
+    };
+
+    const preferred = 4 + Math.floor(Math.random() * 2);
+    const height = canClearColumn(preferred)
+      ? preferred
+      : preferred === 5 && canClearColumn(4)
+        ? 4
+        : 0;
+    if (height === 0) return [];
+
     const dirtyMap = new Map<string, [number, number]>();
     const addDirty = (list: [number, number][]) => {
       for (const [cx, cz] of list) dirtyMap.set(`${cx},${cz}`, [cx, cz]);
     };
-
-    const height = 4 + Math.floor(Math.random() * 2);
-    if (ty + height + 2 >= WORLD_HEIGHT) return [];
 
     for (let y = 0; y < height; y++) {
       addDirty(this.setBlock(tx, ty + y, tz, BlockId.OakLog));
@@ -474,7 +533,7 @@ export class VoxelWorld {
           const by = crownStart + dy;
           const bz = tz + dz;
           const cur = this.getBlock(bx, by, bz);
-          if (cur === BlockId.Air || BLOCKS[cur]?.crossPlant) {
+          if ((cur === BlockId.Air || BLOCKS[cur]?.crossPlant) && !isBlocked?.(bx, by, bz)) {
             addDirty(this.setBlock(bx, by, bz, BlockId.OakLeaves));
           }
         }
@@ -829,6 +888,7 @@ export class VoxelWorld {
     dy: number,
     dz: number,
     maxDist = 6.5,
+    solidOnly = false,
   ): RaycastHit | null {
     let ix = Math.floor(ox);
     let iy = Math.floor(oy);
@@ -854,12 +914,16 @@ export class VoxelWorld {
     let ny = 0;
     let nz = 0;
 
-    for (let i = 0; i < 64; i++) {
+    const maxSteps = Math.max(64, Math.ceil(maxDist * 3) + 4);
+    for (let i = 0; i < maxSteps; i++) {
       if (dist > maxDist) return null;
 
       if (i > 0) {
         const block = this.getBlock(ix, iy, iz);
-        if (block !== BlockId.Air && !BLOCKS[block]?.liquid) {
+        const isHit = solidOnly
+          ? Boolean(BLOCKS[block]?.solid)
+          : block !== BlockId.Air && !BLOCKS[block]?.liquid;
+        if (isHit) {
           return { x: ix, y: iy, z: iz, nx, ny, nz, block, distance: dist };
         }
       }
