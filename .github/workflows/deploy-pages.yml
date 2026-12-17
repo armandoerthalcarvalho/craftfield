@@ -50,7 +50,7 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Cache npm store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.npm
           key: ${{ runner.os }}-npm-${{ hashFiles('package-lock.json', 'bun.lock', 'package.json') }}
