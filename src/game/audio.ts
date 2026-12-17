@@ -19,10 +19,11 @@ export type AudioMobKind =
 export class VoxelAudio {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private disposed = false;
   public muted = false;
 
   private ensureContext(): AudioContext | null {
-    if (this.muted) return null;
+    if (this.disposed || this.muted || typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -39,7 +40,7 @@ export class VoxelAudio {
 
   private buildNoiseBuffer() {
     if (!this.ctx) return;
-    const len = this.ctx.sampleRate * 0.8;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * 0.8));
     const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
     const data = buf.getChannelData(0);
     for (let i = 0; i < len; i++) {
@@ -50,6 +51,24 @@ export class VoxelAudio {
 
   public unlock() {
     this.ensureContext();
+  }
+
+  public setMuted(muted: boolean) {
+    this.muted = muted;
+    if (this.disposed) return;
+    if (muted && this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
+  }
+
+  public dispose() {
+    this.disposed = true;
+    const ctx = this.ctx;
+    this.ctx = null;
+    this.noiseBuffer = null;
+    if (ctx && ctx.state !== 'closed') {
+      ctx.close().catch(() => {});
+    }
   }
 
   private playFilteredNoise(

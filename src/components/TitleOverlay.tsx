@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { WORLD_PRESETS, WorldPreset } from '../game/blocks';
-import { GameMode } from '../game/storage';
+import { GameMode, getSplashNote, normalizeWorldSeed } from '../game/storage';
 
 interface TitleOverlayProps {
   mode: GameMode;
@@ -36,13 +36,13 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   const [seedInput, setSeedInput] = useState(String(seed));
 
   const splashText = useMemo(
-    () => SPLASH_NOTES[seed % SPLASH_NOTES.length],
+    () => getSplashNote(seed, SPLASH_NOTES),
     [seed],
   );
 
   const handleCreateCustom = () => {
-    const parsed = Number(seedInput.replace(/[^0-9]/g, ''));
-    onGenerateWorld(selectedPreset, parsed > 0 ? parsed : undefined);
+    const parsed = normalizeWorldSeed(seedInput);
+    onGenerateWorld(selectedPreset, parsed ?? undefined);
   };
 
   return (
@@ -150,7 +150,11 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
             <div className="grid grid-cols-2 gap-2.5 mt-1">
               <button
                 type="button"
-                onClick={() => setShowWorldOpts(true)}
+                onClick={() => {
+                  setSelectedPreset(preset);
+                  setSeedInput(String(seed));
+                  setShowWorldOpts(true);
+                }}
                 className="mc-btn py-2.5 px-3 text-xs font-bold cursor-pointer"
               >
                 New World...
